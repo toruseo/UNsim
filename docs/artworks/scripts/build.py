@@ -33,8 +33,7 @@ NABLA = "M20 -700H694L357 0Z M497.7 -592H216.3L357 -299.7Z"
 NABLA_BOX = (20, -700, 694, 0)
 NABLA_N = [("SemiBoldItalic", "N", 674)]
 NABLA_SCALE = 0.125
-NABLA_FILL, NABLA_OUTLINE = "#306998", "#FFD43B"
-NABLA_OUTLINE_W = 1.5  # width of the yellow outline outside the fill, in the mark's coordinates (512 x 512)
+NABLA_FILL = "#306998"
 
 # Hero: loss landscape (gen_surface.py) with the foothills reaching down to the height of the summit mirrored about the canvas centre
 SURFACE = dict(hp=240, sq=150, start="761.5,196.8", t1=0.3)
@@ -49,11 +48,8 @@ def nabla_n(n_path, n_bbox):
     x0, y0 = min(NABLA_BOX[0], n_bbox[0]), min(NABLA_BOX[1], n_bbox[1])
     x1, y1 = max(NABLA_BOX[2], n_bbox[2]), max(NABLA_BOX[3], n_bbox[3])
     x, y = 256 - (x0 + x1) / 2 * NABLA_SCALE, 256 - (y0 + y1) / 2 * NABLA_SCALE
-    attrs = (f'transform="{sp.tf(x, y, NABLA_SCALE)}" fill="{NABLA_FILL}" stroke="{NABLA_OUTLINE}" stroke-width="{sp.sw(NABLA_OUTLINE_W, NABLA_SCALE)}"'
-             ' stroke-linejoin="round" paint-order="stroke"')
-    return ("  <!-- Nabla N in the centre: a triangle with sharp corners drawn on the increment sign of Poppins SemiBold, and the N of Poppins SemiBold Italic (SIL OFL 1.1);"
-            " one path, so that the yellow outline of either part never covers the fill of the other -->\n"
-            f"  <path {attrs} d=\"{NABLA} {n_path}\"/>\n")
+    return ("  <!-- Nabla N in the centre: a triangle with sharp corners drawn on the increment sign of Poppins SemiBold, and the N of Poppins SemiBold Italic (SIL OFL 1.1) -->\n"
+            f"  <path transform=\"{sp.tf(x, y, NABLA_SCALE)}\" fill=\"{NABLA_FILL}\" d=\"{NABLA} {n_path}\"/>\n")
 
 
 def text_outlines(wm, tag, colour):
