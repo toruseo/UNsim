@@ -80,6 +80,8 @@ class NetworkConfig(NamedTuple):
     logit_temperature: float  # temperature for logit route choice (s)
     node_fifo: str  # "strict" (FIFO by cumulative-curve inverse mapping) or "coarse" (proportional)
     dtype: str = "float32"  # floating-point type of the simulation arrays ("float32" or "float64")
+    tt_average: bool = False  # DUO route choice uses link travel times averaged since the previous route update
+    fifo_segments: int = 4  # FIFO segments of a sending cohort in the node model of node_fifo="strict" (1: the whole cohort)
 
 
 class Params(NamedTuple):
@@ -106,13 +108,10 @@ class Params(NamedTuple):
         External demand per timestep at each node.
     turning_fractions : jnp.ndarray, (n_nodes, max_in, max_out)
         Turning fraction matrix for INM general nodes.
-    toll : jnp.ndarray, (n_links, n_toll_steps)
+    toll : jnp.ndarray, (n_links, n_toll_steps) or (n_dests, n_links, n_toll_steps)
         Congestion pricing toll in seconds (time equivalent) per link
         per toll step. Zero for untolled links.
-    route_bias : jnp.ndarray, (n_dests, n_nodes, max_out)
-        Additive bias on the logit route-choice logits (dimensionless).
-        Zero recovers the pure cost-based logit split. Only used for
-        route_choice "duo_logit".
+        With the leading destination axis, traffic to each destination sees its own toll (destination-specific routing cost).
     """
     u: jnp.ndarray
     kappa: jnp.ndarray
@@ -126,10 +125,7 @@ class Params(NamedTuple):
     demand_rate: jnp.ndarray
     turning_fractions: jnp.ndarray
     od_demand_rate: jnp.ndarray  # (n_nodes, n_dests, tsize) per-OD demand for DUO
-    toll: jnp.ndarray  # (n_links, n_toll_steps) congestion pricing toll (s)
-    route_bias: jnp.ndarray  # (n_dests, n_nodes, max_out) additive logit
-    # bias on duo_logit route choice; zeros recover the pure cost-based
-    # split
+    toll: jnp.ndarray  # (n_links, n_toll_steps) or (n_dests, n_links, n_toll_steps) congestion pricing toll (s)
 
 
 class LinkState(NamedTuple):
@@ -200,8 +196,10 @@ class ScanCarry(NamedTuple):
     prev_next_link_ids : jnp.ndarray, (n_dests, n_nodes)
     prev_dists : jnp.ndarray, (n_dests, n_nodes)
         Cached shortest-path distances from last route update.
-    prev_link_cost : jnp.ndarray, (n_links,)
+    prev_link_cost : jnp.ndarray, (n_links,) or (n_dests, n_links)
         Cached generalized link costs from last route update (logit routing uses them until the next update).
+    tt_sum : jnp.ndarray, (n_links,)
+        Sum of the instantaneous link travel times of the steps since the last route update (stays zero unless ``config.tt_average``).
     """
     cum_arrival_w: jnp.ndarray
     cum_departure_w: jnp.ndarray
@@ -214,6 +212,7 @@ class ScanCarry(NamedTuple):
     prev_next_link_ids: jnp.ndarray
     prev_dists: jnp.ndarray
     prev_link_cost: jnp.ndarray
+    tt_sum: jnp.ndarray
 
 
 class FwdCarry(NamedTuple):
@@ -240,8 +239,10 @@ class FwdCarry(NamedTuple):
     prev_next_link_ids : jnp.ndarray, (n_dests, n_nodes)
     prev_dists : jnp.ndarray, (n_dests, n_nodes)
         Cached shortest-path distances from last route update.
-    prev_link_cost : jnp.ndarray, (n_links,)
+    prev_link_cost : jnp.ndarray, (n_links,) or (n_dests, n_links)
         Cached generalized link costs from last route update.
+    tt_sum : jnp.ndarray, (n_links,)
+        Sum of the instantaneous link travel times of the steps since the last route update (stays zero unless ``config.tt_average``).
     """
     cum_arrival: jnp.ndarray
     cum_departure: jnp.ndarray
@@ -253,6 +254,7 @@ class FwdCarry(NamedTuple):
     prev_next_link_ids: jnp.ndarray
     prev_dists: jnp.ndarray
     prev_link_cost: jnp.ndarray
+    tt_sum: jnp.ndarray
 
 
 class StepOutput(NamedTuple):
@@ -979,6 +981,7 @@ def simulation_step(carry, t_index, params, link_state, config):
         prev_next_link_ids=carry.prev_next_link_ids,
         prev_dists=carry.prev_dists,
         prev_link_cost=carry.prev_link_cost,
+        tt_sum=carry.tt_sum,
     )
 
     output = StepOutput(
@@ -1038,6 +1041,7 @@ def simulation_step_fwd(carry, t_index, params, link_state, config):
         prev_next_link_ids=carry.prev_next_link_ids,
         prev_dists=carry.prev_dists,
         prev_link_cost=carry.prev_link_cost,
+        tt_sum=carry.tt_sum,
     )
 
     output = StepOutput(
@@ -1217,7 +1221,8 @@ def simulate(params, config, differentiable=True, checkpoint_every=None):
             orig_out_d=jnp.zeros((0, n_dests), dtype=config.dtype),
             prev_next_link_ids=jnp.full((n_dests, config.n_nodes), -1, dtype=jnp.int32),
             prev_dists=jnp.full((n_dests, config.n_nodes), 1e15, dtype=config.dtype),
-            prev_link_cost=jnp.zeros(config.n_links, dtype=config.dtype),
+            prev_link_cost=jnp.zeros(params.toll.shape[:-1], dtype=config.dtype),
+            tt_sum=jnp.zeros(config.n_links, dtype=config.dtype),
         )
         step_fn = functools.partial(simulation_step,
                                     params=params, link_state=link_state, config=config)
@@ -1239,7 +1244,8 @@ def simulate(params, config, differentiable=True, checkpoint_every=None):
             orig_out_d=jnp.zeros((0, n_dests), dtype=config.dtype),
             prev_next_link_ids=jnp.full((n_dests, config.n_nodes), -1, dtype=jnp.int32),
             prev_dists=jnp.full((n_dests, config.n_nodes), 1e15, dtype=config.dtype),
-            prev_link_cost=jnp.zeros(config.n_links, dtype=config.dtype),
+            prev_link_cost=jnp.zeros(params.toll.shape[:-1], dtype=config.dtype),
+            tt_sum=jnp.zeros(config.n_links, dtype=config.dtype),
         )
         step_fn = functools.partial(simulation_step_fwd,
                                     params=params, link_state=link_state, config=config)
@@ -1535,7 +1541,7 @@ def link_exit_time_batch(link_ids, t_enters, state, params, config):
     return _tie_max(t_freeflow, t_queue)
 
 
-def compute_link_cost_from_state(t_depart, state, params, config):
+def compute_link_cost_from_state(t_depart, state, params, config, dest_node=None):
     """Compute generalized link costs from post-simulation state. Differentiable.
 
     Recomputes a ``LinkState`` and instantaneous travel times at
@@ -1548,6 +1554,8 @@ def compute_link_cost_from_state(t_depart, state, params, config):
     state : SimState
     params : Params
     config : NetworkConfig
+    dest_node : int, optional
+        Destination node ID whose toll is used. Required when ``params.toll`` is destination-specific.
 
     Returns
     -------
@@ -1564,7 +1572,10 @@ def compute_link_cost_from_state(t_depart, state, params, config):
         t_index, state, link_state, params, config, method=config.tt_method)
     toll_step = jnp.minimum(
         t_index // config.toll_step_size, config.n_toll_steps - 1)
-    current_toll = params.toll[:, toll_step]
+    if params.toll.ndim == 3:
+        current_toll = params.toll[jnp.argmax(config.dest_node_ids == dest_node), :, toll_step]
+    else:
+        current_toll = params.toll[:, toll_step]
     return link_tt + current_toll, link_tt
 
 
@@ -1606,7 +1617,7 @@ def travel_time_soft(origin_node, dest_node, t_depart, state, params, config,
     max_out = config.max_out
 
     # --- 1. Link costs at departure time ---
-    link_cost, _ = compute_link_cost_from_state(t_depart, state, params, config)
+    link_cost, _ = compute_link_cost_from_state(t_depart, state, params, config, dest_node)
 
     # --- 2. Bellman-Ford shortest distances to dest_node ---
     dists, _ = bellman_ford_reverse(link_cost, dest_node, config)
@@ -1726,7 +1737,7 @@ def logsum_travel_time(origin_node, dest_node, t_depart, state, params, config,
     n_nodes = config.n_nodes
     INF = 1e15
 
-    link_cost, _ = compute_link_cost_from_state(t_depart, state, params, config)
+    link_cost, _ = compute_link_cost_from_state(t_depart, state, params, config, dest_node)
 
     safe_outlinks = jnp.maximum(config.node_outlinks, 0)   # (n_nodes, max_out)
     outlink_valid = config.node_outlinks >= 0
@@ -1780,7 +1791,7 @@ def travel_time_auto(origin_node, dest_node, t_depart, state, params, config):
     jnp scalar
         Travel time (s).
     """
-    link_cost, _ = compute_link_cost_from_state(t_depart, state, params, config)
+    link_cost, _ = compute_link_cost_from_state(t_depart, state, params, config, dest_node)
     _, next_link_ids = bellman_ford_reverse(link_cost, dest_node, config)
     # Stop gradient on the discrete route choice
     next_link_ids = jax.lax.stop_gradient(next_link_ids)
@@ -1822,12 +1833,13 @@ def travel_time_auto(origin_node, dest_node, t_depart, state, params, config):
 _FLAT_TOL = 1e-6  # veh; segments of the cumulative curve narrower than this are treated as flat
 
 
-def _fifo_lookup_batch(cum_agg, cum_d, values, t_max, follow_rank=True):
+def _fifo_lookup_batch(cum_agg, cum_d, values, t_max):
     """Per-destination cumulative counts at a given rank of each aggregate cumulative curve.
 
     JAX counterpart of ``unsim._fifo_lookup``, vectorized over rows.
     Inverts the piecewise linear curve cum_agg[i] to find tau <= t_max with cum_agg[i](tau) = values[i] and returns cum_d[i, :, tau].
     Entries of ``cum_agg`` beyond ``t_max`` are not yet written and are ignored in the search.
+    The derivative summed over destinations equals the derivative of the rank, also where the rank hits a grid value, reaches the end of the written range or lies on a flat segment.
 
     Parameters
     ----------
@@ -1843,9 +1855,6 @@ def _fifo_lookup_batch(cum_agg, cum_d, values, t_max, follow_rank=True):
         Rank N on each aggregate curve.
     t_max : jnp scalar int
         Largest timestep index allowed for tau.
-    follow_rank : bool, optional
-        If True (default), the derivative summed over destinations equals the derivative of the rank, also where the rank hits a grid value, reaches the end of the written range or lies on a flat segment (used for departures).
-        If False, the derivative of the interpolation on the segment of the rank is used, and a rank on a grid value where the curve rises takes the segment before it (used for the sending cohort, whose composition only sets turning fractions).
 
     Returns
     -------
@@ -1856,13 +1865,6 @@ def _fifo_lookup_batch(cum_agg, cum_d, values, t_max, follow_rank=True):
     j = jnp.sum(masked <= values[:, None], axis=1) - 1  # bisect_right - 1
     j = jnp.clip(j, 0, jnp.maximum(t_max - 1, 0))
     rows = jnp.arange(n)
-    if not follow_rank:
-        # A cohort that ends exactly at a grid value where the curve rises takes the segment before it, where it ends
-        # when every demand is slightly smaller (see "Derivatives at ties"). The value is the same array entry.
-        # Plateaus keep segment j: the per-destination curves can differ along a float32 plateau of the aggregate.
-        j_prev = jnp.maximum(j - 1, 0)
-        use_left = (j > 0) & (cum_agg[rows, j] == values) & (cum_agg[rows, j] - cum_agg[rows, j_prev] > _FLAT_TOL)
-        j = jnp.where(use_left, j_prev, j)
     lo = cum_agg[rows, j]
     hi = cum_agg[rows, j + 1]
     # Segments narrower than FLAT_TOL vehicles are treated as flat: the interpolation
@@ -1878,10 +1880,6 @@ def _fifo_lookup_batch(cum_agg, cum_d, values, t_max, follow_rank=True):
     lo_d = both[:, 0, :]
     hi_d = both[:, 1, :]
     out = jnp.where(frac >= 1.0, hi_d, lo_d + frac * (hi_d - lo_d))
-    if not follow_rank:
-        # The value is out; the derivative is that of the interpolation on segment j with the unclipped fraction.
-        lin = lo_d + frac_raw * (hi_d - lo_d)
-        return jax.lax.stop_gradient(out) + (lin - jax.lax.stop_gradient(lin))
     # The value is out; the derivative is that of lin (see "Derivatives at ties").
     # lin interpolates on segment j with the unclipped fraction.
     # On a flat segment it adds the change of the rank, split by the composition of the segment p-1..p through which the curve reached the plateau (the last vehicles in FIFO order).
@@ -1893,6 +1891,346 @@ def _fifo_lookup_batch(cum_agg, cum_d, values, t_max, follow_rank=True):
     share = jnp.where(total > _FLAT_TOL, rise / jnp.where(total > _FLAT_TOL, total, 1.0), 1.0 / rise.shape[1])
     lin = lo_d + frac_raw * (hi_d - lo_d) + jnp.where(valid[:, None], 0.0, (values - lo)[:, None] * share)
     return jax.lax.stop_gradient(out) + (lin - jax.lax.stop_gradient(lin))
+
+
+def _cohort_segments_batch(cum_agg, cum_d, r0, r0_d, demands, dt, t_max, n_seg):
+    """FIFO segments of the sending cohorts and their per-destination vehicle counts.
+
+    JAX counterpart of ``unsim._cohort_segments``, vectorized over rows (without the routing).
+    The cohort of row i is the vehicles of ranks r0[i] to r0[i] + demands[i]*dt on cum_agg[i].
+    It is split at the grid values of cum_agg[i]: each of the first ``n_seg - 1`` segments is the part of one arrival timestep, and the last segment holds the rest of the cohort.
+    With ``n_seg = 1`` the whole cohort is one segment.
+    A segment that ends exactly at the end of the cohort has the derivative of the demand, and the per-destination counts at the end of the cohort take the derivative of the interpolation on the arrival segment in which the cohort ends when every demand is slightly smaller (see "Derivatives at ties").
+
+    Parameters
+    ----------
+    cum_agg : jnp.ndarray, (n, T+1)
+        Aggregate cumulative curves, non-decreasing up to t_max.
+    cum_d : jnp.ndarray, (T+1, n, k)
+        Per-destination cumulative curves whose sum over k equals cum_agg (time-major, see ``_fifo_lookup_batch``).
+    r0 : jnp.ndarray, (n,)
+        Rank of the first vehicle of each cohort.
+    r0_d : jnp.ndarray, (n, k)
+        Per-destination cumulative departures so far. Their sum over k is ``r0``.
+    demands : jnp.ndarray, (n,)
+        Size of each cohort as a flow rate (veh/s).
+    dt : float
+        Timestep width (s).
+    t_max : jnp scalar int
+        Largest written timestep index of the curves.
+    n_seg : int
+        Number of segments.
+
+    Returns
+    -------
+    ends : jnp.ndarray, (n, n_seg)
+        Flow (veh/s) that has left when each segment is exhausted. Non-decreasing, and the last column is ``demands``.
+    counts : jnp.ndarray, (n, n_seg, k)
+        Vehicles of each destination in each segment (up to a common factor within a segment).
+    """
+    K = n_seg
+    n, T1 = cum_agg.shape
+    rows = jnp.arange(n)
+    r1 = r0 + dt * demands
+    masked = jnp.where(jnp.arange(T1)[None, :] <= t_max, cum_agg, jnp.inf)
+    j_max = jnp.maximum(t_max - 1, 0)
+    # Arrival segment in which the cohort ends.
+    # A cohort that ends exactly at a grid value where the curve rises takes the segment before it, where it ends
+    # when every demand is slightly smaller. The value is the same array entry.
+    # Plateaus keep segment j: the per-destination curves can differ along a float32 plateau of the aggregate.
+    j = jnp.clip(jnp.sum(masked <= r1[:, None], axis=1) - 1, 0, j_max)
+    j_prev = jnp.maximum(j - 1, 0)
+    use_left = (j > 0) & (cum_agg[rows, j] == r1) & (cum_agg[rows, j] - cum_agg[rows, j_prev] > _FLAT_TOL)
+    j = jnp.where(use_left, j_prev, j)
+    lo = cum_agg[rows, j]
+    hi = cum_agg[rows, j + 1]
+    valid = (hi - lo) > _FLAT_TOL
+    frac_raw = jnp.where(valid, (r1 - lo) / jnp.where(valid, hi - lo, 1.0), 0.0)[:, None]
+    frac = jnp.clip(frac_raw, 0.0, 1.0)
+    cols = jnp.stack([j, j + 1], axis=-1)
+    if K > 1:
+        # Grid columns j0 .. j0+K-1: the arrival segment in which the cohort starts and the K-1 grid values after its start
+        j0 = jnp.clip(jnp.sum(masked <= r0[:, None], axis=1) - 1, 0, j_max)
+        g = jnp.minimum(j0[:, None] + jnp.arange(K)[None, :], t_max)  # (n, K)
+        cols = jnp.concatenate([cols, g], axis=1)
+    # One gather for all columns: the VJP of each gather from the full-history array materializes an array of that size per scan step.
+    got = cum_d[cols, rows[:, None], :]  # (n, 2 or K+2, k)
+    lo_d = got[:, 0, :]
+    hi_d = got[:, 1, :]
+    # Counts at the end of the cohort: the value is out; the derivative is that of the interpolation with the unclipped fraction.
+    out = jnp.where(frac >= 1.0, hi_d, lo_d + frac * (hi_d - lo_d))
+    lin = lo_d + frac_raw * (hi_d - lo_d)
+    end_d = jax.lax.stop_gradient(out) + (lin - jax.lax.stop_gradient(lin))
+    if K == 1:
+        # One segment: the whole cohort, from its first vehicle
+        return demands[:, None], _nonneg(end_d - r0_d)[:, None, :]
+    grid_d = got[:, 2:, :]  # (n, K, k)
+    # The counts are non-negative by FIFO wherever the segment is not empty; the clamp passes the derivative through.
+    counts = _nonneg(jnp.concatenate(
+        [grid_d[:, 1:, :] - grid_d[:, :-1, :], (end_d - grid_d[:, -1, :])[:, None, :]], axis=1))
+    # Segment ends in flow units, limited to the cohort. At a tie the derivative is that of the demand.
+    # The tie tolerance covers the float32 rounding of the count difference.
+    grid_rank = cum_agg[rows[:, None], g[:, 1:]]  # (n, K-1)
+    atol = _COUNT_ULPS * jnp.finfo(jnp.float32).eps * (jnp.abs(grid_rank) + jnp.abs(r0)[:, None]) / dt
+    ends = _nonneg(_tie_min_atol(demands[:, None], (grid_rank - r0[:, None]) / dt, atol))
+    return jnp.concatenate([ends, demands[:, None]], axis=1), counts
+
+
+# Iterations of the FIFO node model that always run; the others run only if an inlink of some node is still active after them.
+# One iteration is enough when the first outlink that fills stops every inlink of the node (or no outlink fills).
+_INM_FIRST = 1
+
+
+def _inm_fifo_batch(ends, tf, alpha, sup, fc, iv, ov):
+    """Incremental Node Model on the FIFO segments of the sending cohorts, for all nodes.
+
+    JAX counterpart of ``unsim._inm_fifo``, with the same flows.
+    ``unsim._inm_fifo`` advances from event to event, an event being the end of a segment of an inlink or the fill of an outlink.
+    Here one iteration covers all segment ends up to the next fill.
+    Between two fills each inlink sends its segments one after another at the rate of its priority, up to the first segment that sends to a full outlink.
+    The inflow of each outlink is then a piecewise linear function of the step, and the step at which the next outlink fills is solved directly.
+    An iteration without a fill is the last one, so that at most ``max_out + 2`` iterations are needed (``max_out + 1`` fills, the node capacity included).
+    The first ``_INM_FIRST`` iterations always run; the others run only if an inlink of some node is still active after them.
+    Segment ends of several inlinks that coincide before the fill do not affect the derivatives.
+
+    Parameters
+    ----------
+    ends : jnp.ndarray, (n_nodes, max_in, K)
+        Segment ends of each inlink (veh/s); the last column is the demand.
+    tf : jnp.ndarray, (n_nodes, max_in, K, max_out)
+        Turning fractions of each segment.
+    alpha : jnp.ndarray, (n_nodes, max_in)
+        Merge priorities.
+    sup : jnp.ndarray, (n_nodes, max_out)
+        Supplies of the outlinks.
+    fc : jnp.ndarray, (n_nodes,)
+        Flow capacities of the nodes.
+    iv : jnp.ndarray of bool, (n_nodes, max_in)
+        Valid inlinks.
+    ov : jnp.ndarray of bool, (n_nodes, max_out)
+        Valid outlinks.
+
+    Returns
+    -------
+    jnp.ndarray, (n_nodes, max_in)
+        Outflow rates of the inlinks.
+    """
+    n_nodes, max_in, K = ends.shape
+    max_out = sup.shape[1]
+    P = max_in * K
+    sg = jax.lax.stop_gradient
+    EPS_INM = 1e-10
+    # Turning fractions below EPS_B do not count as "sending to j" in the FIFO blocking rule (same rule as unsim._inm_fifo).
+    EPS_B = 1e-6
+    # The node flow capacity acts as one more outlink that every vehicle passes
+    B_all_n = jnp.concatenate([tf, jnp.ones((n_nodes, max_in, K, 1), dtype=tf.dtype)], axis=3)
+    sigma_n = jnp.concatenate([sup, fc[:, None]], axis=1)
+    ov1_n = jnp.concatenate([ov, jnp.ones((n_nodes, 1), dtype=bool)], axis=1)
+    dem_n = ends[:, :, -1]
+
+    # An empty segment is skipped: its end is the end of the segment before it, also in the derivative
+    cols = [jnp.zeros((n_nodes, max_in), dtype=ends.dtype)]
+    for k in range(K):
+        cols.append(jnp.where(ends[:, :, k] <= cols[-1], cols[-1], ends[:, :, k]))
+    starts_n = jnp.stack(cols[:-1], axis=2)
+    ends_n = jnp.stack(cols[1:], axis=2)
+
+    def limits(qi, qo, ends, starts, B_all, alpha, sigma, iv, ov1):
+        # Flow that each inlink of one node can send before it reaches a segment that sends to a full outlink
+        q2 = qi[:, None]
+        sends = B_all > EPS_B
+        out_full = jnp.logical_and(qo >= (sigma - EPS_INM), ov1)
+        seg_blocked = jnp.any(jnp.logical_and(sends, out_full[None, None, :]), axis=2)
+        pos = jnp.where(starts > q2, starts, q2)
+        lim = jnp.min(jnp.where(jnp.logical_and(seg_blocked, ends > pos), pos, ends[:, -1:]), axis=1)
+        active = iv & (qi < lim - EPS_INM) & (alpha > 1e-15)
+        return sends, out_full, lim, active
+
+    def inm_body(carry_iter, ends, starts, B_all, alpha, sigma, iv, ov1):
+        # One iteration for one node: up to the step at which the next outlink fills
+        qi, qo = carry_iter
+        dem = ends[:, -1]
+        q2 = qi[:, None]
+        sends, out_full, lim, active = limits(qi, qo, ends, starts, B_all, alpha, sigma, iv, ov1)
+        # Pieces: the part of each segment between the flow sent so far and the limit.
+        # Piece (i, k) is sent from step t0 to step t1 and adds to outlink j at the rate alpha[i] * B_all[i, k, j].
+        l2 = lim[:, None]
+        a = jnp.where(starts <= q2, q2, jnp.where(starts >= l2, l2, starts))
+        b = jnp.where(ends <= q2, q2, jnp.where(ends >= l2, l2, ends))
+        on = active[:, None] & (b > a)
+        seg_len = jnp.where(on, b - a, 0.0)
+        off = a - q2
+        al = jnp.where(active, alpha, 1.0)[:, None]
+        t0 = jnp.where(on, off / al, 0.0)
+        t1 = jnp.where(on, (b - q2) / al, 0.0)
+        rem = sigma - qo
+        # Outlinks that can fill: not full, and some piece sends to them
+        cand = ov1 & ~out_full & jnp.any(on[:, :, None] & sends, axis=(0, 1))
+
+        # Interval of the step between two piece ends in which the first outlink fills (values only).
+        # G[m, j] is the inflow of outlink j when piece m ends.
+        T = sg(t1).reshape(P)
+        X = jnp.clip(jnp.broadcast_to(sg(al), (max_in, K)).reshape(P)[None, :] * T[:, None] - sg(off).reshape(P)[None, :],
+                     0.0, sg(seg_len).reshape(P)[None, :])
+        G = jnp.sum(X[:, :, None] * sg(B_all).reshape(P, max_out + 1)[None, :, :], axis=1)
+        before = jnp.all(jnp.logical_or(~cand[None, :], G < sg(rem)[None, :]), axis=1)
+        T_lo = jnp.max(jnp.where(before, T, 0.0))
+        T_hi = jnp.min(jnp.where(before, jnp.inf, T))
+
+        def fill_step(done, act):
+            # Step at which each outlink fills when the pieces ``done`` are sent in full and the pieces ``act`` are being sent
+            num = (rem - jnp.sum(jnp.where(done[:, :, None], B_all * seg_len[:, :, None], 0.0), axis=(0, 1))
+                   + jnp.sum(jnp.where(act[:, :, None], B_all * off[:, :, None], 0.0), axis=(0, 1)))
+            slope = jnp.sum(jnp.where(act[:, :, None], B_all * al[:, :, None], 0.0), axis=(0, 1))
+            ok = cand & (slope > 1e-15)
+            return jnp.where(ok, num / jnp.where(ok, slope, 1.0), jnp.inf)
+
+        theta_out = fill_step(on & (t1 <= T_lo), on & (t0 <= T_lo) & (t1 > T_lo))
+        theta = sg(jnp.clip(jnp.min(theta_out), T_lo, T_hi))
+        any_fill = jnp.isfinite(theta)
+        th = jnp.where(any_fill, theta, 0.0)
+        # Flow sent at the step (value). Without a fill every inlink reaches its limit.
+        # The ends of the pieces that are sent in full by the step are met exactly.
+        passed = jnp.max(jnp.where(on & (t1 <= th), b, q2), axis=1)
+        x = sg(jnp.where(any_fill, jnp.minimum(jnp.maximum(qi + jnp.where(active, alpha, 0.0) * th, passed), lim), lim))
+
+        # Derivatives (see "Derivatives at ties").
+        # A piece that ends at the step of the fill is sent in full just before the fill, and its inlink takes the derivative of the piece end.
+        # Exception: a piece that sends to an outlink that fills, and that is not the end of the demand, is stopped by the outlink,
+        # whichever comes first, and its inlink takes the derivative of the step at which the outlink fills.
+        # That step has the derivative of the fill with the supply left after the pieces that are sent in full.
+        full_hi = jnp.any((~before & (T == T_hi))[:, None] & (G >= sg(rem)[None, :]), axis=0)
+        filled = cand & any_fill & ((jnp.isfinite(theta_out) & ((theta_out <= th) | _near(theta_out, th)))
+                                    | (full_hi & (th >= T_hi)))
+        near_end = on & _near(t1, th)
+        stopped = near_end & jnp.any(sends & filled[None, None, :], axis=2) & ~_near(b, dem[:, None])
+        reached = near_end & ~stopped
+        done = on & (((t1 < th) & ~near_end) | reached)
+        act = on & ~done & (t0 < th) & ~_near(t0, th)
+        theta_d = fill_step(done, act)
+        fills = filled & jnp.isfinite(theta_d)
+        theta_fill = jnp.where(jnp.any(fills), jnp.min(jnp.where(fills, theta_d, jnp.inf)), 0.0)
+        q_run = qi + jnp.where(active, alpha, 0.0) * (th + (theta_fill - sg(theta_fill)))
+        stopped_i = jnp.any(stopped, axis=1)
+        reached_i = jnp.any(reached, axis=1) & ~stopped_i
+        end_i = jnp.where(reached_i, jnp.max(jnp.where(reached, b, -jnp.inf), axis=1), 0.0)
+        use_run = any_fill & (stopped_i | ~(reached_i | (x >= lim)))
+        d_in = jnp.where(use_run, q_run, jnp.where(any_fill & reached_i, end_i, lim))
+        qi_new = jnp.where(active, d_in + sg(x - d_in), qi)
+        # The outlink increments are the turning-fraction sums of the inlink increments, so that the linearization conserves flow at the node.
+        # A piece at whose end the inlink is stopped counts as being sent, so that its part has the derivative of the inlink flow.
+        x2 = sg(qi_new)[:, None]
+        sent = jnp.where(on & (b <= x2) & ~stopped, seg_len, jnp.where(on & (a < x2), qi_new[:, None] - a, 0.0))
+        qo_new = qo + jnp.sum(B_all * sent[:, :, None], axis=(0, 1))
+        # Outlinks that fill land exactly on the supply (value only)
+        qo_new = qo_new + sg(jnp.where(filled, sigma, qo_new) - qo_new)
+        return qi_new, qo_new
+
+    consts = (ends_n, starts_n, B_all_n, alpha, sigma_n, iv, ov1_n)
+
+    def run(carry, n_iter):
+        # Unrolled: the loop is short, and unrolling lets the compiler fuse across iterations.
+        # A scan stacks the intermediate values of the iterations that reverse-mode differentiation keeps.
+        return jax.lax.scan(lambda c, _: (jax.vmap(inm_body)(c, *consts), None), carry, None, length=n_iter, unroll=True)[0]
+
+    # An inlink without demand sends nothing (value 0). Its outflow takes the derivative of its demand, i.e. of the flow that
+    # an infinitesimal demand would send, unless an outlink has no supply; the outlinks take the matching derivative,
+    # so that the other inlinks see the supply that is left (see "Derivatives at ties").
+    B_first = B_all_n[:, :, 0, :]
+    no_supply = jnp.logical_and(sigma_n <= EPS_INM, ov1_n)
+    idle = iv & (dem_n <= EPS_INM) & ~jnp.any(jnp.logical_and(B_first > EPS_B, no_supply[:, None, :]), axis=2)
+    qi_init = jnp.where(idle, dem_n - sg(dem_n), 0.0)
+    qo_init = jnp.sum(B_first * qi_init[:, :, None], axis=1)
+    n_total = max_out + 2
+    n_first = min(_INM_FIRST, n_total)
+    carry = run((qi_init, qo_init), n_first)
+    if n_total > n_first:
+        # Iterations without an active inlink change neither the flows nor their derivatives.
+        # jax.checkpoint: reverse-mode differentiation recomputes these iterations in the backward pass instead of
+        # keeping their intermediate values, which would be written at every timestep even when the iterations do not run.
+        more = jnp.any(jax.vmap(lambda *args: limits(*args)[3])(*carry, *consts))
+        carry = jax.lax.cond(more, jax.checkpoint(lambda c: run(c, n_total - n_first), prevent_cse=False), lambda c: c, carry)
+    return carry[0]
+
+
+def _fifo_node_model(t_index, demands, supplies, cum_dep_cur, demand_queue, params, config, route_match,
+                     cum_arrival_full, cum_arrival_d, cum_departure_d_cur, orig_out_d, od_cum, od_cum_agg, origin_ids):
+    """Aggregate node models of one DUO timestep with ``config.node_fifo == "strict"``.
+
+    Mirrors ``World._duo_transfer_fifo`` and the strict branch of ``World._duo_transfer_origin``.
+    Every node is solved by the Incremental Node Model on the FIFO segments of the sending cohorts of its inlinks (``_inm_fifo_batch``).
+    The vertical queue of an origin is its only inlink (slot 0).
+
+    Parameters
+    ----------
+    t_index : jnp scalar int
+        Absolute timestep index.
+    demands, supplies : jnp.ndarray, (n_links,)
+    cum_dep_cur : jnp.ndarray, (n_links,)
+        Aggregate cumulative departures at t_index.
+    demand_queue : jnp.ndarray, (n_nodes,)
+        Vertical queues of the origins at t_index.
+    params : Params
+        ``demand_rate`` must be the per-origin sum of ``od_demand_rate``.
+    config : NetworkConfig
+    route_match : jnp.ndarray, (n_dests, n_nodes, max_out)
+    cum_arrival_full : jnp.ndarray, (n_links, tsize+1)
+    cum_arrival_d : jnp.ndarray, (tsize+1, n_links, n_dests)
+    cum_departure_d_cur : jnp.ndarray, (n_links, n_dests)
+    orig_out_d : jnp.ndarray, (n_origins, n_dests)
+    od_cum : jnp.ndarray, (tsize+1, n_origins, n_dests)
+    od_cum_agg : jnp.ndarray, (n_origins, tsize+1)
+    origin_ids : jnp.ndarray, (n_origins,) int32
+
+    Returns
+    -------
+    outflows : jnp.ndarray, (n_links,)
+        Aggregate outflow rates of the links.
+    orig_flow : jnp.ndarray, (n_origins,)
+        Aggregate departure rates of the origin vertical queues.
+    new_dq : jnp.ndarray, (n_nodes,)
+    """
+    dt = config.deltat
+    safe_in = jnp.maximum(config.node_inlinks, 0)  # (n_nodes, max_in)
+    in_valid = config.node_inlinks >= 0
+    safe_out = jnp.maximum(config.node_outlinks, 0)  # (n_nodes, max_out)
+    out_valid = config.node_outlinks >= 0
+
+    # Cohort segments of the links and of the origin vertical queues (queued vehicles plus the demand of this step)
+    ends_l, counts_l = _cohort_segments_batch(
+        cum_arrival_full, cum_arrival_d, cum_dep_cur, cum_departure_d_cur, demands, dt, t_index, config.fifo_segments)
+    ext_demand = params.demand_rate[origin_ids, t_index]
+    dq = demand_queue[origin_ids]
+    ends_o, counts_o = _cohort_segments_batch(
+        od_cum_agg, od_cum, jnp.sum(orig_out_d, axis=1), orig_out_d, ext_demand + dq / dt, dt, t_index + 1,
+        config.fifo_segments)
+    ends = (ends_l[safe_in] * in_valid[:, :, None]).at[origin_ids, 0].set(ends_o)  # (n_nodes, max_in, K)
+
+    # Turning fractions of each segment (rows sum to 1; equal split for a segment without routed vehicles)
+    n_out = config.node_n_outlinks[:, None]
+    equal_split = jnp.where(jnp.arange(config.max_out)[None, :] < n_out, 1.0 / jnp.maximum(n_out, 1), 0.0)  # (n_nodes, max_out)
+
+    def segment_tf(counts, node_ids):
+        # Explicit sum over destinations: the matrix product of einsum is not exact in float32 on GPU (relative error 2e-4 observed),
+        # and the fractions must agree with the routing of the per-destination outflows.
+        P = route_match[:, node_ids, :].transpose(1, 0, 2)  # (n, n_dests, max_out)
+        to_out = jnp.sum(counts[:, :, :, None] * P[:, None, :, :], axis=2)  # (n, K, max_out)
+        total = jnp.sum(to_out, axis=2, keepdims=True)
+        return jnp.where(total > 1e-10, to_out / jnp.where(total > 1e-10, total, 1.0), equal_split[node_ids][:, None, :])
+
+    tf = (segment_tf(counts_l, config.link_end_node)[safe_in] * in_valid[:, :, None, None]).at[origin_ids, 0].set(
+        segment_tf(counts_o, origin_ids))  # (n_nodes, max_in, K, max_out)
+
+    alpha = params.merge_priority[safe_in].at[origin_ids, 0].set(1.0)
+    q_in = _inm_fifo_batch(
+        ends, tf, alpha, supplies[safe_out], params.flow_capacity,
+        in_valid.at[origin_ids, 0].set(True), out_valid)  # (n_nodes, max_in)
+
+    outflows = jnp.zeros(config.n_links, dtype=config.dtype).at[safe_in.ravel()].add((q_in * in_valid).ravel())
+    orig_flow = q_in[origin_ids, 0]
+    # The queue update is non-negative because orig_flow does not exceed the queue plus the demand of this step.
+    new_dq = demand_queue.at[origin_ids].set(_nonneg(dq + (ext_demand - orig_flow) * dt))
+    return outflows, orig_flow, new_dq
 
 
 def _n_hist(config):
@@ -1936,10 +2274,9 @@ def _duo_commodity_step(t_index, demands, supplies, state, cum_dep_cur, cum_arr_
     """Node models and per-destination transfer of one DUO timestep.
 
     Mirrors Steps 4-7 of ``World._exec_duo``:
-    turning fractions from the destination composition of each inlink's sending cohort,
     aggregate node models, per-destination departures on links and on the origin vertical queues,
     and routing of the per-destination outflows to the downstream links.
-    With ``config.node_fifo == "strict"`` departures follow FIFO, N_D^s(t+1) = N_U^s(tau) with N_U(tau) = N_D(t+1);
+    With ``config.node_fifo == "strict"`` the node models run on the FIFO segments of the sending cohorts (``_fifo_node_model``) and departures follow FIFO, N_D^s(t+1) = N_U^s(tau) with N_U(tau) = N_D(t+1);
     with ``"coarse"`` they are proportional to the composition of all vehicles that have entered the link,
     turning fractions use the vehicles on the inlinks (shared by all inlinks), and origin queues depart in proportion to the queued composition.
 
@@ -1989,59 +2326,49 @@ def _duo_commodity_step(t_index, demands, supplies, state, cum_dep_cur, cum_arr_
     inlink_valid = config.node_inlinks >= 0
     safe_outlinks = jnp.maximum(config.node_outlinks, 0)  # (n_nodes, max_out)
     outlink_valid = config.node_outlinks >= 0
-    n_out = config.node_n_outlinks[:, None]
-    equal_split = jnp.where(
-        jnp.arange(config.max_out)[None, :] < n_out,
-        1.0 / jnp.maximum(n_out, 1), 0.0)  # (n_nodes, max_out)
 
     strict = config.node_fifo == "strict"
     if strict:
-        # Sending cohort composition of each link: the vehicles that can leave in this step,
-        # ranks N_D(t) to N_D(t) + D*dt: S^s = N_U^s(tau_D) - N_D^s(t), N_U(tau_D) = N_D(t) + D*dt
-        # The cohort is non-negative by FIFO; the clamp passes the derivative through (see "Derivatives at ties").
-        send_d = _nonneg(
-            _fifo_lookup_batch(cum_arrival_full, cum_arrival_d, cum_dep_cur + dt * demands, t_index,
-                               follow_rank=False)
-            - cum_departure_d_cur)
-    else:
-        # coarse: composition of all vehicles on the link
-        send_d = _nonneg(ca_d_cur - cum_departure_d_cur)
-    # Origin vertical queues: queued vehicles plus the demand of this step
-    send_orig = _nonneg(od_cum[t_index + 1] - orig_out_d)  # (n_origins, n_dests)
-    send_orig_dense = jnp.zeros((n_nodes, n_dests), dtype=config.dtype).at[origin_ids].set(send_orig)
-
-    # Per-inlink turning fractions and aggregate diverge ratios
-    inlink_send = send_d[safe_inlinks] * inlink_valid[:, :, None]  # (n_nodes, max_in, n_dests)
-    to_out = jnp.einsum("nid,dno->nio", inlink_send, route_match)  # (n_nodes, max_in, max_out)
-    agg_to_out = jnp.sum(to_out, axis=1) + jnp.einsum("nd,dno->no", send_orig_dense, route_match)
-    total = jnp.sum(agg_to_out, axis=1, keepdims=True)
-    duo_diverge = jnp.where(total > 1e-10, agg_to_out / jnp.maximum(total, 1e-10), equal_split)
-    if strict:
-        total_i = jnp.sum(to_out, axis=2, keepdims=True)
-        duo_tf = jnp.where(total_i > 1e-10, to_out / jnp.maximum(total_i, 1e-10),
-                           equal_split[:, None, :])
-    else:
-        # coarse: all inlinks share the node-level ratios
-        duo_tf = jnp.broadcast_to(duo_diverge[:, None, :], (n_nodes, config.max_in, config.max_out))
-    params_duo = params._replace(diverge_ratios=duo_diverge, turning_fractions=duo_tf)
-
-    # Aggregate node models
-    inflows, outflows, new_dq, _ = compute_node_transfers(
-        t_index, demands, supplies, state, params_duo, config)
-
-    # Per-destination departures of links
-    if strict:
+        # Aggregate node models on the FIFO segments of the sending cohorts
+        outflows, orig_flow, new_dq = _fifo_node_model(
+            t_index, demands, supplies, cum_dep_cur, state.demand_queue, params, config, route_match,
+            cum_arrival_full, cum_arrival_d, cum_departure_d_cur, orig_out_d, od_cum, od_cum_agg, origin_ids)
+        # Per-destination departures of links
         N_D_new = cum_dep_cur + dt * outflows
         cd_new = _fifo_lookup_batch(cum_arrival_full, cum_arrival_d, N_D_new, t_index)
         outflow_d = (cd_new - cum_departure_d_cur) / dt
     else:
+        n_out = config.node_n_outlinks[:, None]
+        equal_split = jnp.where(
+            jnp.arange(config.max_out)[None, :] < n_out,
+            1.0 / jnp.maximum(n_out, 1), 0.0)  # (n_nodes, max_out)
+        # coarse: composition of all vehicles on the link
+        send_d = _nonneg(ca_d_cur - cum_departure_d_cur)
+        # Origin vertical queues: queued vehicles plus the demand of this step
+        send_orig = _nonneg(od_cum[t_index + 1] - orig_out_d)  # (n_origins, n_dests)
+        send_orig_dense = jnp.zeros((n_nodes, n_dests), dtype=config.dtype).at[origin_ids].set(send_orig)
+
+        # Aggregate diverge ratios, shared by all inlinks of a node
+        inlink_send = send_d[safe_inlinks] * inlink_valid[:, :, None]  # (n_nodes, max_in, n_dests)
+        to_out = jnp.einsum("nid,dno->nio", inlink_send, route_match)  # (n_nodes, max_in, max_out)
+        agg_to_out = jnp.sum(to_out, axis=1) + jnp.einsum("nd,dno->no", send_orig_dense, route_match)
+        total = jnp.sum(agg_to_out, axis=1, keepdims=True)
+        duo_diverge = jnp.where(total > 1e-10, agg_to_out / jnp.maximum(total, 1e-10), equal_split)
+        duo_tf = jnp.broadcast_to(duo_diverge[:, None, :], (n_nodes, config.max_in, config.max_out))
+        params_duo = params._replace(diverge_ratios=duo_diverge, turning_fractions=duo_tf)
+
+        # Aggregate node models
+        inflows, outflows, new_dq, _ = compute_node_transfers(
+            t_index, demands, supplies, state, params_duo, config)
+        orig_flow = jnp.sum(inflows[safe_outlinks[origin_ids]] * outlink_valid[origin_ids], axis=1)
+
+        # Per-destination departures of links
         ratio = jnp.where(cum_arr_cur[:, None] > 1e-10,
                           ca_d_cur / jnp.maximum(cum_arr_cur[:, None], 1e-10), 0.0)
         outflow_d = outflows[:, None] * ratio
         cd_new = cum_departure_d_cur + dt * outflow_d
 
     # Per-destination departures of the origin vertical queues
-    orig_flow = jnp.sum(inflows[safe_outlinks[origin_ids]] * outlink_valid[origin_ids], axis=1)
     if strict:
         N_out_new = jnp.sum(orig_out_d, axis=1) + dt * orig_flow
         out_new = _fifo_lookup_batch(od_cum_agg, od_cum, N_out_new, t_index + 1)
@@ -2356,6 +2683,54 @@ def compute_instantaneous_tt(t_index, state, link_state, params, config,
 def bellman_ford_reverse(link_tt, dest_id, config):
     """Reverse Bellman-Ford from a single destination. Fully vectorized JAX.
 
+    The values are those of ``_bellman_ford_relax``. The derivative of ``dist`` with respect to
+    ``link_tt`` is not taken through the relaxation iterations: the tangent of ``dist[n]`` is the
+    sum of the tangents of ``link_tt`` along the path from ``n`` to the destination in the
+    returned tree ``next_link_id``, accumulated by pointer doubling. This rule is linear in the
+    tangent, so forward mode, reverse mode and higher orders are all available. It equals the
+    derivative of the iterations when the iterations have converged and no equal-cost paths exist;
+    at equal-cost paths it follows the single path of the returned tree.
+
+    Parameters
+    ----------
+    link_tt : jnp.ndarray, (n_links,)
+        Link travel times (positive).
+    dest_id : int
+        Destination node ID.
+    config : NetworkConfig
+
+    Returns
+    -------
+    dist : jnp.ndarray, (n_nodes,) float
+        Shortest distance from each node to destination.
+    next_link_id : jnp.ndarray, (n_nodes,) int32
+        For each node, the link ID to take toward dest. -1 if unreachable.
+    """
+    # The tree is acyclic for positive link_tt, so its depth is below n_nodes
+    n_rounds = max(1, int(np.ceil(np.log2(config.n_nodes))))
+
+    @jax.custom_jvp
+    def bf(link_tt, dest_id):
+        return _bellman_ford_relax(link_tt, dest_id, config)
+
+    @bf.defjvp
+    def bf_jvp(primals, tangents):
+        dist, pred = bf(*primals)
+        valid = pred >= 0
+        safe_pred = jnp.maximum(pred, 0)
+        acc = jnp.where(valid, tangents[0][safe_pred], 0.0)
+        succ = jnp.where(valid, config.link_end_node[safe_pred], jnp.arange(config.n_nodes))
+        for _ in range(n_rounds):
+            acc = acc + acc[succ]
+            succ = succ[succ]
+        return (dist, pred), (acc, np.zeros(pred.shape, dtype=jax.dtypes.float0))
+
+    return bf(link_tt, jnp.asarray(dest_id))
+
+
+def _bellman_ford_relax(link_tt, dest_id, config):
+    """Relaxation iterations of the reverse Bellman-Ford from a single destination.
+
     Uses scatter-min for parallel edge relaxation (no sequential loops).
 
     Parameters
@@ -2420,7 +2795,8 @@ def bellman_ford_all_dests(link_tt, config):
 
     Parameters
     ----------
-    link_tt : jnp.ndarray, (n_links,)
+    link_tt : jnp.ndarray, (n_links,) or (n_dests, n_links)
+        Link costs, common to all destinations or one row per destination.
     config : NetworkConfig
 
     Returns
@@ -2429,10 +2805,44 @@ def bellman_ford_all_dests(link_tt, config):
         Shortest distances from each node to each destination.
     next_link_ids : jnp.ndarray, (n_dests, n_nodes) int32
     """
+    if link_tt.ndim == 2:
+        return jax.vmap(lambda c, dest_id: bellman_ford_reverse(c, dest_id, config))(link_tt, config.dest_node_ids)
+
     def bf_single(dest_id):
         return bellman_ford_reverse(link_tt, dest_id, config)
 
     return jax.vmap(bf_single)(config.dest_node_ids)
+
+
+def _duo_route_tt(t_index, link_tt, tt_sum, config):
+    """Link travel times used by the DUO route choice and the updated running sum.
+
+    With ``config.tt_average`` the route choice at a route update step uses the mean of the
+    instantaneous link travel times of the steps after the previous route update up to and
+    including the current step (``route_update_interval`` samples; one sample at t_index = 0).
+    Otherwise it uses the instantaneous travel times of the current step.
+
+    Parameters
+    ----------
+    t_index : jnp scalar int
+    link_tt : jnp.ndarray, (n_links,)
+        Instantaneous link travel times of the current step.
+    tt_sum : jnp.ndarray, (n_links,)
+        Sum of the instantaneous link travel times of the steps since the last route update.
+    config : NetworkConfig
+
+    Returns
+    -------
+    route_tt : jnp.ndarray, (n_links,)
+        Travel times for the route choice. Only valid at route update steps when averaging.
+    new_tt_sum : jnp.ndarray, (n_links,)
+    """
+    if not config.tt_average:
+        return link_tt, tt_sum
+    acc = tt_sum + link_tt
+    n_samples = jnp.where(t_index == 0, 1, config.route_update_interval)
+    is_update = (t_index % config.route_update_interval) == 0
+    return acc / n_samples, jnp.where(is_update, 0.0, acc)
 
 
 def duo_simulation_step(carry, t_index, params, link_state, config,
@@ -2469,14 +2879,15 @@ def duo_simulation_step(carry, t_index, params, link_state, config,
     # Step 2: Instantaneous travel times (window-relative)
     link_tt = compute_instantaneous_tt(W, fake_state, link_state, params, config,
                                        method=config.tt_method)
+    link_tt, new_tt_sum = _duo_route_tt(t_index, link_tt, carry.tt_sum, config)
 
     # Step 2b: Add congestion pricing toll for generalized cost
     toll_step = jnp.minimum(
         t_index // config.toll_step_size,
         config.n_toll_steps - 1
     )
-    current_toll = params.toll[:, toll_step]
-    link_cost = link_tt + current_toll
+    current_toll = params.toll[..., toll_step]
+    link_cost = link_tt + current_toll  # (n_links,), or (n_dests, n_links) for a destination-specific toll
 
     # Step 3: Bellman-Ford shortest paths (recomputed every route_update_interval steps)
     should_update = (t_index % config.route_update_interval) == 0
@@ -2493,7 +2904,7 @@ def duo_simulation_step(carry, t_index, params, link_state, config,
         dists = jax.lax.stop_gradient(dists)
 
     # Step 4: Routing matrices
-    route_match = _duo_route_match(next_link_ids, dists, route_cost, params, config)
+    route_match = _duo_route_match(next_link_ids, dists, route_cost, config)
 
     # Steps 5-7: Node models, FIFO departures by destination, routing
     ht, ht1 = _hist_indices(config, t_index)
@@ -2526,6 +2937,7 @@ def duo_simulation_step(carry, t_index, params, link_state, config,
         prev_next_link_ids=next_link_ids,
         prev_dists=dists,
         prev_link_cost=route_cost,
+        tt_sum=new_tt_sum,
     )
 
     output = StepOutput(
@@ -2538,18 +2950,17 @@ def duo_simulation_step(carry, t_index, params, link_state, config,
     return new_carry, output
 
 
-def _duo_route_match(next_link_ids, dists, link_cost, params, config):
+def _duo_route_match(next_link_ids, dists, link_cost, config):
     """Routing matrices route_match[d, n, o]: fraction of destination-d flow leaving node n through outlink o.
 
     Hard routing follows the shortest path trees. Logit routing uses softmax of
-    -(link cost + distance from the outlink's end node) / temperature plus ``params.route_bias``.
+    -(link cost + distance from the outlink's end node) / temperature.
 
     Parameters
     ----------
     next_link_ids : jnp.ndarray, (n_dests, n_nodes) int32
     dists : jnp.ndarray, (n_dests, n_nodes)
-    link_cost : jnp.ndarray, (n_links,)
-    params : Params
+    link_cost : jnp.ndarray, (n_links,) or (n_dests, n_links)
     config : NetworkConfig
 
     Returns
@@ -2564,13 +2975,12 @@ def _duo_route_match(next_link_ids, dists, link_cost, params, config):
         outlink_end_nodes = config.link_end_node[safe_outlinks]  # (n_nodes, max_out)
         safe_end_nodes = jnp.maximum(outlink_end_nodes, 0)
         dist_from_end = dists[:, safe_end_nodes]  # (n_dests, n_nodes, max_out)
-        cost_via = link_cost[safe_outlinks][None, :, :] + dist_from_end  # (n_dests, n_nodes, max_out)
+        cost_via = link_cost[..., safe_outlinks] + dist_from_end  # (n_dests, n_nodes, max_out)
         # Mask invalid outlinks; use 0 logit for nodes with no outlinks
         # to avoid softmax([-inf,...]) = NaN
         INF = 1e15
         cost_via = jnp.where(outlink_valid[None, :, :], cost_via, INF)
-        logits = -cost_via / config.logit_temperature \
-            + params.route_bias[:, :, :cost_via.shape[2]]
+        logits = -cost_via / config.logit_temperature
         has_outlinks = config.node_n_outlinks > 0  # (n_nodes,)
         logits = jnp.where(
             ~has_outlinks[None, :, None],
@@ -2619,14 +3029,15 @@ def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
     # Step 2: Instantaneous travel times (absolute t_index)
     link_tt = compute_instantaneous_tt(t_index, state, link_state, params, config,
                                        method=config.tt_method)
+    link_tt, new_tt_sum = _duo_route_tt(t_index, link_tt, carry.tt_sum, config)
 
     # Step 2b: Add congestion pricing toll for generalized cost
     toll_step = jnp.minimum(
         t_index // config.toll_step_size,
         config.n_toll_steps - 1
     )
-    current_toll = params.toll[:, toll_step]
-    link_cost = link_tt + current_toll
+    current_toll = params.toll[..., toll_step]
+    link_cost = link_tt + current_toll  # (n_links,), or (n_dests, n_links) for a destination-specific toll
 
     # Step 3: Bellman-Ford shortest paths (recomputed every route_update_interval steps)
     should_update = (t_index % config.route_update_interval) == 0
@@ -2642,7 +3053,7 @@ def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
         dists = jax.lax.stop_gradient(dists)
 
     # Step 4: Routing matrices
-    route_match = _duo_route_match(next_link_ids, dists, route_cost, params, config)
+    route_match = _duo_route_match(next_link_ids, dists, route_cost, config)
 
     # Steps 5-7: Node models, FIFO departures by destination, routing
     ht, ht1 = _hist_indices(config, t_index)
@@ -2669,6 +3080,7 @@ def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
         prev_next_link_ids=next_link_ids,
         prev_dists=dists,
         prev_link_cost=route_cost,
+        tt_sum=new_tt_sum,
     )
 
     output = StepOutput(
@@ -2729,7 +3141,8 @@ def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
             orig_out_d=jnp.zeros((n_origins, n_dests), dtype=config.dtype),
             prev_next_link_ids=jnp.full((n_dests, config.n_nodes), -1, dtype=jnp.int32),
             prev_dists=jnp.full((n_dests, config.n_nodes), 1e15, dtype=config.dtype),
-            prev_link_cost=jnp.zeros(config.n_links, dtype=config.dtype),
+            prev_link_cost=jnp.zeros(params.toll.shape[:-1], dtype=config.dtype),
+            tt_sum=jnp.zeros(config.n_links, dtype=config.dtype),
         )
         step_fn = functools.partial(duo_simulation_step,
                                     params=params, link_state=link_state, config=config,
@@ -2752,7 +3165,8 @@ def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
             orig_out_d=jnp.zeros((n_origins, n_dests), dtype=config.dtype),
             prev_next_link_ids=jnp.full((n_dests, config.n_nodes), -1, dtype=jnp.int32),
             prev_dists=jnp.full((n_dests, config.n_nodes), 1e15, dtype=config.dtype),
-            prev_link_cost=jnp.zeros(config.n_links, dtype=config.dtype),
+            prev_link_cost=jnp.zeros(params.toll.shape[:-1], dtype=config.dtype),
+            tt_sum=jnp.zeros(config.n_links, dtype=config.dtype),
         )
         step_fn = functools.partial(duo_simulation_step_fwd,
                                     params=params, link_state=link_state, config=config,
@@ -2932,6 +3346,8 @@ def world_to_jax(W, dtype="float32"):
         use_logit=(W.ROUTE_CHOICE == "duo_logit"),
         logit_temperature=float(getattr(W, 'LOGIT_TEMPERATURE', 60.0)),
         node_fifo=getattr(W, "NODE_FIFO", "strict"),
+        tt_average=(getattr(W, "DUO_TRAVEL_TIME", "instant") == "average"),
+        fifo_segments=getattr(W, "FIFO_SEGMENTS", 4),
         dtype=dtype,
     )
 
@@ -2949,9 +3365,6 @@ def world_to_jax(W, dtype="float32"):
         turning_fractions=jnp.array(tf),
         od_demand_rate=jnp.array(od_demand_rate),
         toll=jnp.array(toll_arr),
-        route_bias=jnp.zeros((od_demand_rate.shape[1],
-                              od_demand_rate.shape[0],
-                              tf.shape[2]), dtype=config.dtype),
     )
 
     return params, config

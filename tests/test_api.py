@@ -28,7 +28,7 @@ def build_merge_world(merge_priority2=1):
     merge_priority2 : float, optional
         Merge priority of link2. link1 has priority 1.
     """
-    W = World(name="", deltat=5, tmax=2000, print_mode=0)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
     W.addNode("merge", 1, 1)
@@ -43,7 +43,7 @@ def build_merge_world(merge_priority2=1):
 
 def build_capacity_world():
     """Same merge network but link3 uses the (u, w, capacity) parameterization."""
-    W = World(name="", deltat=5, tmax=2000, print_mode=0)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
     W.addNode("merge", 1, 1)
@@ -338,7 +338,7 @@ class TestCompilation:
 
 class TestDemand:
     def test_adddemand_returns_demand(self):
-        W = World(name="", deltat=5, tmax=100, print_mode=0)
+        W = World(name="", deltat=5, tmax=100, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("a", 0, 0)
         W.addNode("b", 1, 0)
         W.addLink("ab", "a", "b", length=100, free_flow_speed=20)

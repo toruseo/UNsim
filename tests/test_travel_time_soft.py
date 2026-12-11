@@ -33,7 +33,7 @@ from unsim.unsim_diff import (
 
 def make_2link_network():
     """2-link straight road: orig --link0--> mid --link1--> dest."""
-    W = World(name="", deltat=5, tmax=2000, print_mode=0)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
     W.addNode("dest", 2, 2)
@@ -54,7 +54,7 @@ def make_y_network():
     Free-flow TT: fast=75s, slow=150s.
     """
     W = World(name="", deltat=5, tmax=2000, print_mode=0,
-              route_choice="duo_logit")
+              route_choice="duo_logit", duo_travel_time="instant")
     W.LOGIT_TEMPERATURE = 60.0
     W.addNode("orig", 0, 0)
     W.addNode("mid1", 1, 1)
@@ -74,7 +74,7 @@ def make_y_network():
 
 def make_bottleneck_network():
     """2-link bottleneck: link2 has lower capacity."""
-    W = World(name="", deltat=5, tmax=2000, print_mode=0)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
     W.addNode("dest", 2, 2)

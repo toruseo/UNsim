@@ -17,7 +17,7 @@ from unsim import *
 @pytest.fixture
 def bottleneck_world():
     """2-link bottleneck scenario."""
-    W = World(name="test_vis", deltat=5, tmax=1000, print_mode=0)
+    W = World(name="test_vis", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
     W.addNode("dest", 2, 2)
@@ -31,7 +31,7 @@ def bottleneck_world():
 @pytest.fixture
 def merge_world():
     """2-to-1 merge scenario."""
-    W = World(name="test_merge_vis", deltat=5, tmax=800, print_mode=0)
+    W = World(name="test_merge_vis", deltat=5, tmax=800, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
     W.addNode("merge", 1, 1)

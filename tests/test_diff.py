@@ -47,7 +47,7 @@ def run_both(world_factory):
 def _factory_minimal_merge(n_in=2):
     """Factory for minimal n-to-1 merge world."""
     def factory():
-        W = World(name="", deltat=1, tmax=3, print_mode=0)
+        W = World(name="", deltat=1, tmax=3, print_mode=0, route_choice="fix", duo_travel_time="instant")
         for i in range(n_in):
             W.addNode(f"orig{i}", 0, i)
         W.addNode("merge", 1, 1)
@@ -74,7 +74,7 @@ def _factory_merge3(priorities=(1, 2, 1), demands=(0.4, 0.4, 0.4)):
         Demand rates (veh/s) from orig1, orig2, orig3 to dest during 0-1000 s.
     """
     def factory():
-        W = World(name="", deltat=5, tmax=1200, print_mode=0)
+        W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
         for i in range(3):
             W.addNode(f"orig{i+1}", 0, 2 * i)
         W.addNode("merge", 1, 2)
@@ -119,7 +119,7 @@ class TestNumericalAgreement:
     def test_1link_freeflow(self):
         """Single link, free flow."""
         def factory():
-            W = World(name="", deltat=5, tmax=2000, print_mode=0)
+            W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("dest", 1, 1)
             W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -148,7 +148,7 @@ class TestNumericalAgreement:
     def test_1link_maxflow(self):
         """Single link, overcapacity demand."""
         def factory():
-            W = World(name="", deltat=5, tmax=2000, print_mode=0)
+            W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("dest", 1, 1)
             W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -163,7 +163,7 @@ class TestNumericalAgreement:
     def test_2link_bottleneck(self):
         """2-link bottleneck due to speed difference."""
         def factory():
-            W = World(name="", deltat=5, tmax=2000, print_mode=0)
+            W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("mid", 1, 1)
             W.addNode("dest", 2, 2)
@@ -181,7 +181,7 @@ class TestNumericalAgreement:
     def test_merge_fair(self):
         """2-to-1 merge, equal priority, congestion."""
         def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0)
+            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig1", 0, 0)
             W.addNode("orig2", 0, 2)
             W.addNode("merge", 1, 1)
@@ -203,7 +203,7 @@ class TestNumericalAgreement:
     def test_merge_unfair(self):
         """2-to-1 merge, priority 1:2."""
         def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0)
+            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig1", 0, 0)
             W.addNode("orig2", 0, 2)
             W.addNode("merge", 1, 1)
@@ -232,7 +232,7 @@ class TestNumericalAgreement:
     def test_diverge(self):
         """1-to-2 diverge."""
         def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0)
+            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("mid", 1, 1)
             W.addNode("dest1", 2, 0)
@@ -282,7 +282,7 @@ class TestNumericalAgreement:
     def test_merge_2inlinks_linkwise(self, p1, p2, dem):
         """2-to-1 merge (fair/unfair): check every link's cumulative arrival and departure."""
         def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0)
+            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig1", 0, 0)
             W.addNode("orig2", 0, 2)
             W.addNode("merge", 1, 1)
@@ -313,7 +313,7 @@ class TestNumericalAgreement:
     def test_merge_4inlinks_linkwise(self):
         """4-to-1 merge: check link-wise cumulative counts for 4 inlinks."""
         def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0)
+            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
             for i in range(1, 5):
                 W.addNode(f"orig{i}", 0, i * 2)
             W.addNode("merge", 1, 4)
@@ -392,7 +392,7 @@ class TestGradient:
 
     def test_grad_demand(self):
         """Gradient of TTT w.r.t. demand rate."""
-        W = World(name="", deltat=5, tmax=1000, print_mode=0)
+        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("dest", 1, 1)
         W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -414,7 +414,7 @@ class TestGradient:
 
     def test_grad_freeflow_speed(self):
         """Gradient of TTT w.r.t. free flow speed."""
-        W = World(name="", deltat=5, tmax=1000, print_mode=0)
+        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("dest", 1, 1)
         W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -436,7 +436,7 @@ class TestGradient:
 
     def test_grad_merge_priority(self):
         """Gradient of TTT w.r.t. merge priority."""
-        W = World(name="", deltat=5, tmax=1000, print_mode=0)
+        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig1", 0, 0)
         W.addNode("orig2", 0, 2)
         W.addNode("merge", 1, 1)
@@ -462,7 +462,7 @@ class TestGradient:
 
     def test_jit_consistency(self):
         """jax.jit produces same results as non-jit."""
-        W = World(name="", deltat=5, tmax=1000, print_mode=0)
+        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("dest", 1, 1)
         W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -796,7 +796,7 @@ class TestINM:
         Downstream supplies R_N = R_S = 1400 veh/h, R_W = ``sw_capacity``
         (1400 veh/h in Table 1, 400 veh/h in Table 2).
         """
-        W = World(name="", deltat=5, tmax=3000, print_mode=0)
+        W = World(name="", deltat=5, tmax=3000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("O_S", 0, 0)
         W.addNode("O_E", 2, 0)
         W.addNode("O_N", 1, 2)
@@ -894,7 +894,7 @@ class TestDUO:
 
     def _build_kuwahara(self):
         """Build Kuwahara & Akamatsu (2001) Fig.5 scenario."""
-        W = World(tmax=5*3600, print_mode=0, route_choice="duo")
+        W = World(tmax=5*3600, print_mode=0, route_choice="duo", duo_travel_time="instant")
         W.addNode("1", -2, 0); W.addNode("2", 0, -1); W.addNode("3", 2, -1)
         W.addNode("4", -1, 1); W.addNode("5", 0.5, 1); W.addNode("6", 1.5, 1)
         link_data = [
@@ -961,7 +961,7 @@ class TestTravelTime:
     def test_1link_freeflow(self):
         """Single link, free flow: travel time = d/u."""
         def factory():
-            W = World(name="", deltat=5, tmax=2000, print_mode=0)
+            W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("dest", 1, 1)
             W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -981,7 +981,7 @@ class TestTravelTime:
     def test_2link_freeflow(self):
         """Two links, free flow: travel time = d1/u1 + d2/u2."""
         def factory():
-            W = World(name="", deltat=5, tmax=2000, print_mode=0)
+            W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("mid", 1, 1)
             W.addNode("dest", 2, 2)
@@ -1001,7 +1001,7 @@ class TestTravelTime:
     def test_bottleneck_congestion(self):
         """Bottleneck causes travel time > free flow."""
         def factory():
-            W = World(name="", deltat=5, tmax=2000, print_mode=0)
+            W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig", 0, 0)
             W.addNode("mid", 1, 1)
             W.addNode("dest", 2, 2)
@@ -1033,7 +1033,7 @@ class TestTravelTime:
         so d(origin_flow)/d(demand_rate) = 0. Consequently the entire
         gradient d(travel_time)/d(demand_rate) = 0.
         """
-        W = World(name="", deltat=5, tmax=2000, print_mode=0)
+        W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("mid", 1, 1)
         W.addNode("dest", 2, 2)
@@ -1093,7 +1093,7 @@ class TestTravelTime:
 
         Theory: d(t_freeflow)/d(u) = -d/u^2 = -2.5
         """
-        W = World(name="", deltat=5, tmax=2000, print_mode=0)
+        W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("dest", 1, 1)
         W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -1126,7 +1126,7 @@ class TestTravelTime:
 
         AD gradient verified against central finite differences.
         """
-        W = World(name="", deltat=5, tmax=2000, print_mode=0)
+        W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("dest", 1, 1)
         W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -1174,7 +1174,7 @@ def _check_reg(actual, expected, label=""):
 
 
 def _build_merge_regression():
-    W = World(name="", deltat=5, tmax=2000, print_mode=0)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig1", 0, 0); W.addNode("orig2", 0, 2)
     W.addNode("merge", 1, 1); W.addNode("dest", 2, 1)
     W.addLink("link1", "orig1", "merge", length=1000,
@@ -1211,6 +1211,7 @@ def _build_merge_np(u=(20.0, 20.0, 20.0), mp1=1.0, extra=(0.0, 0.0), q=(0.45, 0.
     World
     """
     q_star, kappa = 0.8, 0.2
+    world_kw = {"route_choice": "fix", "duo_travel_time": "instant", **world_kw}
     W = World(name="", deltat=5, tmax=2000, print_mode=0, **world_kw)
     W.addNode("orig1", 0, 0); W.addNode("orig2", 0, 2)
     W.addNode("merge", 1, 1); W.addNode("dest", 2, 1)
@@ -1453,7 +1454,7 @@ class TestTieConvention:
         """At the CFL limit d = u * dt only the left derivative in u exists (a larger u violates the CFL condition); AD returns it."""
         def build(u2):
             q_star, kappa = 0.8, 0.2
-            W = World(name="", deltat=5, tmax=1500, print_mode=0)
+            W = World(name="", deltat=5, tmax=1500, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("o", 0, 0); W.addNode("m", 1, 0); W.addNode("d", 2, 0)
             for name, a, b, length, u in (("l1", "o", "m", 1000, 20.0), ("l2", "m", "d", 100, u2)):
                 W.addLink(name, a, b, length=length, free_flow_speed=u, backward_wave_speed=q_star / (kappa - q_star / u),
@@ -1483,7 +1484,7 @@ class TestTieConvention:
         """
         def build(dq1=0.0, dq2=0.0, dmp1=0.0):
             q_star, kappa = 0.8, 0.2
-            W = World(name="", deltat=5, tmax=3000, print_mode=0)
+            W = World(name="", deltat=5, tmax=3000, print_mode=0, route_choice="fix", duo_travel_time="instant")
             W.addNode("orig1", 0, 0); W.addNode("orig2", 0, 2)
             W.addNode("gen", 1, 1, turning_fractions={"l1": {"l3": 0.5, "l4": 0.5}, "l2": {"l3": 0.5, "l4": 0.5}})
             W.addNode("dest1", 2, 2); W.addNode("m4", 2, 0); W.addNode("dest2", 3, 0)
@@ -1532,7 +1533,7 @@ class TestTieConvention:
 
 def _build_duo_regression():
     W = World(name="", deltat=5, tmax=4000, print_mode=0,
-              route_choice="duo_logit")
+              route_choice="duo_logit", duo_travel_time="instant")
     W.LOGIT_TEMPERATURE = 60.0
     W.addNode("orig", 0, 0); W.addNode("mid1", 1, 1)
     W.addNode("mid2", 1, -1); W.addNode("dest", 2, 0)

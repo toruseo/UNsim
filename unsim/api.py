@@ -822,6 +822,8 @@ class Objective:
         lines.append(f"    {model.route_choice}")
         if config.use_logit:
             lines.append(f"    temperature: {config.logit_temperature:.0f} s")
+        if config.tt_average:
+            lines.append("    travel time: average since the previous route update")
         lines.append("    gradient through discrete shortest-path index: no")
         lines.append("")
         lines.append("Static quantities:")
