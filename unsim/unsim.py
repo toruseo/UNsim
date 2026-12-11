@@ -104,6 +104,127 @@ def _fifo_lookup(cum_agg, cum_d, value, t_max):
     return cum_d[:, j] + frac * (cum_d[:, j + 1] - cum_d[:, j])
 
 
+def _cohort_segments(cum_agg, cum_d, r0, r0_d, demand, dt, t_max, P, n_seg):
+    """FIFO segments of a sending cohort and their turning fractions.
+
+    The cohort is the vehicles of ranks r0 to r0 + demand*dt on the aggregate cumulative curve ``cum_agg``, in the order in which they leave.
+    Vehicles that entered during the same timestep have one destination composition, so the cohort is split at the grid values of ``cum_agg``.
+    Each of the first ``n_seg - 1`` segments is the part of one arrival timestep, and the last segment holds the rest of the cohort with its mean composition.
+    With ``n_seg = 1`` the whole cohort is one segment.
+
+    Parameters
+    ----------
+    cum_agg : sequence[float]
+        Aggregate cumulative curve, non-decreasing, indexed by timestep.
+    cum_d : np.ndarray
+        Per-destination cumulative curves of shape (n_dests, T+1) whose sum over destinations equals ``cum_agg``.
+    r0 : float
+        Rank of the first vehicle of the cohort (the cumulative departures so far).
+    r0_d : np.ndarray
+        Per-destination cumulative departures so far, shape (n_dests,). Their sum is ``r0``.
+    demand : float
+        Size of the cohort as a flow rate (veh/s).
+    dt : float
+        Timestep width (s).
+    t_max : int
+        Largest written timestep index of the curves.
+    P : np.ndarray
+        Routing matrix of the node, shape (n_dests, n_out).
+    n_seg : int
+        Number of segments.
+
+    Returns
+    -------
+    ends : np.ndarray, (n_seg,)
+        Flow (veh/s) that has left when each segment is exhausted. Non-decreasing, and the last entry is ``demand``.
+    tf : np.ndarray, (n_seg, n_out)
+        Fraction of the routed vehicles of each segment that turn to each outlink. Rows sum to 1 (equal split for a segment without routed vehicles).
+    """
+    K = n_seg
+    j0 = bisect_right(cum_agg, r0, 0, t_max + 1) - 1
+    j0 = min(max(j0, 0), max(t_max - 1, 0))
+    ends = np.empty(K)
+    counts = np.empty((K, cum_d.shape[0]))
+    g_prev = j0
+    for k in range(K - 1):
+        g = min(j0 + k + 1, t_max)
+        ends[k] = min(max((cum_agg[g] - r0) / dt, 0.0), demand)
+        counts[k] = cum_d[:, g] - cum_d[:, g_prev]
+        g_prev = g
+    ends[K - 1] = demand
+    # The last segment starts at a grid value, or at the first vehicle of the cohort if it is the only segment
+    start_d = cum_d[:, g_prev] if K > 1 else r0_d
+    counts[K - 1] = _fifo_lookup(cum_agg, cum_d, r0 + demand * dt, t_max) - start_d
+    to_out = np.maximum(counts, 0.0) @ P
+    total = to_out.sum(axis=1, keepdims=True)
+    tf = np.where(total > 1e-10, to_out / np.maximum(total, 1e-10), 1.0 / P.shape[1])
+    return ends, tf
+
+
+def _inm_fifo(ends, tf, alpha, supplies, flow_capacity):
+    """Incremental Node Model (Floetteroed 2011) on the FIFO segments of the sending cohorts.
+
+    Each inlink sends its segments in order, and the turning fractions of an inlink are those of the segment it is sending.
+    An inlink stops when the segment it is sending has vehicles for an outlink without remaining supply.
+    The flows into the outlinks therefore equal the flows of the vehicles that leave under FIFO, and no outlink receives more than its supply.
+
+    Parameters
+    ----------
+    ends : np.ndarray, (I, K)
+        Segment ends of each inlink from ``_cohort_segments``.
+    tf : np.ndarray, (I, K, J)
+        Turning fractions of each segment from ``_cohort_segments``.
+    alpha : sequence[float], (I,)
+        Merge priorities of the inlinks.
+    supplies : sequence[float], (J,)
+        Supplies of the outlinks (veh/s).
+    flow_capacity : float
+        Maximum total flow through the node (veh/s).
+
+    Returns
+    -------
+    q_in : np.ndarray, (I,)
+        Outflow rates of the inlinks.
+    q_out : np.ndarray, (J,)
+        Inflow rates of the outlinks.
+    """
+    I, K = ends.shape
+    J = len(supplies)
+    rows = np.arange(I)
+    alpha = np.asarray(alpha, dtype=float)
+    # The node flow capacity acts as one more outlink that every vehicle passes
+    B_all = np.concatenate([tf, np.ones((I, K, 1))], axis=2)
+    Sigma = np.append(np.asarray(supplies, dtype=float), flow_capacity)
+    q_in = np.zeros(I)
+    q_out = np.zeros(J + 1)
+    EPS = 1e-10
+    # Turning fractions below EPS_B do not count as "sending to j" in the FIFO blocking rule (see Node._transfer_general)
+    EPS_B = 1e-6
+
+    for _ in range(I * K + J + 2):
+        k = np.minimum((ends <= q_in[:, None]).sum(axis=1), K - 1)  # segment that each inlink is sending
+        seg_end = ends[rows, k]
+        B = B_all[rows, k]
+        full = q_out >= Sigma - EPS
+        d_up = (q_in < ends[:, -1] - EPS) & ~np.any((B > EPS_B) & full[None, :], axis=1)
+        if not d_up.any():
+            break
+        d_down = ~full & np.any(d_up[:, None] & (B > EPS_B), axis=0)
+        phi_in = np.where(d_up, alpha, 0.0)
+        phi_out = phi_in @ B
+        theta_in = np.where(d_up & (phi_in > 1e-15), (seg_end - q_in) / np.maximum(phi_in, 1e-15), np.inf)
+        theta_out = np.where(d_down & (phi_out > 1e-15), (Sigma - q_out) / np.maximum(phi_out, 1e-15), np.inf)
+        theta = min(theta_in.min(), theta_out.min())
+        if theta > 1e17:
+            break
+        theta = max(theta, 0.0)
+        # Inlinks and outlinks that set the step land exactly on the segment end and on the supply
+        q_in = np.where(theta_in <= theta, seg_end, q_in + theta * phi_in)
+        q_out = np.where(theta_out <= theta, Sigma, q_out + theta * phi_out)
+
+    return q_in, q_out[:J]
+
+
 class Node:
     """Network node.
 
@@ -1078,7 +1199,8 @@ class World:
         composition and shortest paths. If False (default), use ratios specified
         in addNode (diverge_ratio, absorption_ratio).
     route_choice : str or None, optional
-        "fix" (default), "aon", "duo", "duo_multipoint" or "duo_logit".
+        "fix", "aon", "duo", "duo_multipoint" or "duo_logit" (default). None is
+        the same as "duo_logit".
     logit_temperature : float, optional
         Temperature (s) of the logit route choice. Default 60.
     node_fifo : str, optional
@@ -1086,14 +1208,30 @@ class World:
         ("aon", "duo", "duo_multipoint", "duo_logit"). "fix" is a single-commodity
         model without destination classes, so the option has no effect there.
         "strict" (default): FIFO by the inverse mapping of the cumulative curves,
-        N_D^s(t) = N_U^s(tau), N_U(tau) = N_D(t); turning fractions from the
-        composition of each inlink's sending cohort.
+        N_D^s(t) = N_U^s(tau), N_U(tau) = N_D(t). The node model runs on the
+        FIFO segments of each inlink's sending cohort (vehicles that entered in
+        the same timestep), so the flows into the outlinks follow the
+        vehicles that leave.
+    fifo_segments : int, optional
+        Number of FIFO segments into which each sending cohort is split in the
+        node model of node_fifo="strict". Default 4. A cohort with more arrival
+        timesteps keeps its first ``fifo_segments - 1`` ones apart and merges
+        the rest. With 1 the whole cohort is one segment (simplified mode):
+        the turning fractions follow the composition of the whole cohort, the
+        node model needs fewer iterations, and the inflow of a link can exceed
+        its supply in the steps in which the composition of a cohort changes.
         "coarse": lightweight approximation. Departures are allocated in
         proportion to the composition of all vehicles that have entered the link,
         turning fractions from the composition of the vehicles on the inlinks
         (shared by all inlinks of a node), and origin queues depart in proportion
         to the queued composition. Does not need the per-destination arrival
         history and violates FIFO.
+    duo_travel_time : str, optional
+        Link travel times used by the route choice of "duo", "duo_multipoint" and
+        "duo_logit" at each route update.
+        "instant": instantaneous travel times at the route update step.
+        "average" (default): mean of the instantaneous travel times of the steps after the
+        previous route update up to and including the route update step.
 
     Attributes
     ----------
@@ -1108,18 +1246,25 @@ class World:
     def __init__(s, name="", deltat=None, tmax=2000, print_mode=1,
                  save_mode=1, show_mode=0, reaction_time=1,
                  random_seed=None, auto_diverge=False,
-                 route_choice=None, logit_temperature=60.0, node_fifo="strict", **kwargs):
+                 route_choice="duo_logit", logit_temperature=60.0, node_fifo="strict",
+                 duo_travel_time="average", fifo_segments=4, **kwargs):
         if node_fifo not in ("strict", "coarse"):
             raise ValueError(f"node_fifo must be 'strict' or 'coarse', got {node_fifo!r}")
         s.NODE_FIFO = node_fifo
+        if int(fifo_segments) != fifo_segments or fifo_segments < 1:
+            raise ValueError(f"fifo_segments must be a positive integer, got {fifo_segments!r}")
+        s.FIFO_SEGMENTS = int(fifo_segments)
+        if duo_travel_time not in ("instant", "average"):
+            raise ValueError(f"duo_travel_time must be 'instant' or 'average', got {duo_travel_time!r}")
+        s.DUO_TRAVEL_TIME = duo_travel_time
         s.NAME = name
         s.DELTAT = deltat  # None = auto-compute in finalize_scenario
         s.TMAX = tmax
         s.REACTION_TIME = reaction_time
         s.AUTO_DIVERGE = auto_diverge
-        # Route choice: "fix" (default), "aon", "duo", "duo_multipoint", "duo_logit"
+        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default)
         if route_choice is None:
-            route_choice = "fix"
+            route_choice = "duo_logit"
         s.ROUTE_CHOICE = route_choice
         s.LOGIT_TEMPERATURE = logit_temperature
         s.print_mode = print_mode
@@ -1557,6 +1702,9 @@ class World:
             s._duo_k_stars = np.array([l.k_star for l in s.LINKS])
             s._duo_cum_arr_snapshot = np.empty(n_links)
             s._duo_cum_dep_snapshot = np.empty(n_links)
+            # duo_travel_time="average": running sum and sample count of the instantaneous link travel times since the last route update
+            s._duo_tt_sum = np.zeros(n_links)
+            s._duo_tt_count = 0
 
             link_name_to_idx = {l.name: i for i, l in enumerate(s.LINKS)}
 
@@ -1716,26 +1864,21 @@ class World:
         if s.T >= s.TSIZE and s.print_mode:
             print(f" Simulation completed. {s.NAME}")
 
-    def _duo_shortest_trees(s, t_seconds):
-        """Compute shortest path trees for all destinations.
+    def _duo_link_tt(s, t_seconds):
+        """Instantaneous travel times of all links.
+
+        Parameters
+        ----------
+        t_seconds : float
+            Time (s).
 
         Returns
         -------
-        tree_arr : np.ndarray, shape (n_dests, n_nodes), int32
-            tree_arr[di, ni] = link index of next hop toward destination di
-            from node ni. -1 if unreachable.
-        dist_arr : np.ndarray, shape (n_dests, n_nodes), float64
-            dist_arr[di, ni] = shortest distance from node ni to dest di.
-            Only returned when route_choice is "duo_logit".
-        link_cost_arr : np.ndarray, shape (n_links,), float64
-            Generalized link cost (travel time + toll).
-            Only returned when route_choice is "duo_logit".
+        np.ndarray, shape (n_links,)
+            Instantaneous link travel times (s).
         """
         tt_method = "multipoint" if s.ROUTE_CHOICE == "duo_multipoint" else "avg_density"
-
-        # Compute link travel times
         n_links = len(s.LINKS)
-        link_tt_arr = np.empty(n_links)
         if tt_method == "avg_density":
             # round: t_seconds = T * DELTAT may evaluate to T - 1e-15 in floating point
             t_idx = max(0, min(int(round(t_seconds / s.DELTAT)), s.TSIZE - 1))
@@ -1750,10 +1893,36 @@ class World:
             v = np.where(k_avg <= s._duo_k_stars, s._duo_u_arr,
                          s._duo_w_arr * (s._duo_kappa_arr - k_avg) / np.maximum(k_avg, 1e-10))
             v = np.clip(v, 0.01, s._duo_u_arr)
-            link_tt_arr = s._duo_length_arr / v
-        else:
-            for i, link in enumerate(s.LINKS):
-                link_tt_arr[i] = link.instantaneous_travel_time(t_seconds, method=tt_method)
+            return s._duo_length_arr / v
+        link_tt_arr = np.empty(n_links)
+        for i, link in enumerate(s.LINKS):
+            link_tt_arr[i] = link.instantaneous_travel_time(t_seconds, method=tt_method)
+        return link_tt_arr
+
+    def _duo_shortest_trees(s, t_seconds, link_tt_arr=None):
+        """Compute shortest path trees for all destinations.
+
+        Parameters
+        ----------
+        t_seconds : float
+            Time (s) of the route update (used for the toll and, if ``link_tt_arr`` is None, the travel times).
+        link_tt_arr : np.ndarray or None, optional
+            Link travel times (n_links,) for the route choice. None uses the instantaneous travel times at ``t_seconds``.
+
+        Returns
+        -------
+        tree_arr : np.ndarray, shape (n_dests, n_nodes), int32
+            tree_arr[di, ni] = link index of next hop toward destination di
+            from node ni. -1 if unreachable.
+        dist_arr : np.ndarray, shape (n_dests, n_nodes), float64
+            dist_arr[di, ni] = shortest distance from node ni to dest di.
+            Only returned when route_choice is "duo_logit".
+        link_cost_arr : np.ndarray, shape (n_links,), float64
+            Generalized link cost (travel time + toll).
+            Only returned when route_choice is "duo_logit".
+        """
+        if link_tt_arr is None:
+            link_tt_arr = s._duo_link_tt(t_seconds)
 
         # Add congestion pricing toll for generalized cost
         toll_arr = np.array([link.get_toll(t_seconds) for link in s.LINKS])
@@ -1870,6 +2039,7 @@ class World:
         route_P = None  # per-node routing matrices (n_dests, n_out)
         use_logit = (s.ROUTE_CHOICE == "duo_logit")
         strict = (s.NODE_FIFO == "strict")
+        tt_average = (s.DUO_TRAVEL_TIME == "average" and s.ROUTE_CHOICE != "aon")
 
         while s.T < t_end:
             s.TIME = s.T * dt
@@ -1888,51 +2058,45 @@ class World:
                 supplies[link] = link.compute_supply(T)
 
             # Step 2-3: Update shortest path trees and routing matrices periodically
+            if tt_average:
+                s._duo_tt_sum += s._duo_link_tt(t_sec)
+                s._duo_tt_count += 1
             if tree_arr is None or T % route_update_interval == 0:
+                link_tt_arr = None
+                if tt_average:
+                    link_tt_arr = s._duo_tt_sum / s._duo_tt_count
+                    s._duo_tt_sum[:] = 0.0
+                    s._duo_tt_count = 0
                 # aon: travel times of the empty network (t=0), also when resumed via duration_t
-                result = s._duo_shortest_trees(0.0 if s.ROUTE_CHOICE == "aon" else t_sec)
+                result = s._duo_shortest_trees(0.0 if s.ROUTE_CHOICE == "aon" else t_sec, link_tt_arr)
                 if use_logit:
                     tree_arr, dist_arr, link_cost_arr = result
                 else:
                     tree_arr = result
                 route_P = s._duo_route_matrices(tree_arr, dist_arr, link_cost_arr)
 
-            # Step 4: Diverge ratios / turning fractions from the destination composition
-            # of each inlink's sending cohort, i.e. the vehicles that can leave in this step:
-            # ranks N_D(T) to N_D(T) + D*dt on the cumulative curves, S^s = N_U^s(tau_D) - N_D^s(T)
-            # with N_U(tau_D) = N_D(T) + D*dt (same inverse mapping as the FIFO departures).
-            for node in multi_out_nodes:
-                ni = node_name_to_idx[node.name]
-                P = route_P[ni]
-                n_out = len(outlink_ids[ni])
-                B = node.turning_fraction_matrix
-                agg_to_out = np.zeros(n_out)
-                for i, inlink in enumerate(node._inlink_list):
-                    if strict:
-                        N_send = inlink.cum_departure[T] + dt * demands[inlink]
-                        send_d = _fifo_lookup(inlink.cum_arrival, inlink._ca_d, N_send, T) - inlink._cd_d[:, T]
-                    else:
-                        # coarse: composition of all vehicles on the inlink
+            # Step 4 (coarse): Diverge ratios / turning fractions from the destination composition
+            # of all vehicles on the inlinks; all inlinks of a node share the node-level ratios.
+            if not strict:
+                for node in multi_out_nodes:
+                    ni = node_name_to_idx[node.name]
+                    P = route_P[ni]
+                    n_out = len(outlink_ids[ni])
+                    B = node.turning_fraction_matrix
+                    agg_to_out = np.zeros(n_out)
+                    for inlink in node._inlink_list:
                         send_d = inlink._ca_d[:, T] - inlink._cd_d[:, T]
-                    to_out = np.maximum(send_d, 0.0) @ P
-                    agg_to_out += to_out
-                    if B is not None and strict:
-                        total_i = to_out.sum()
-                        if total_i > 1e-10:
-                            B[i][:] = to_out / total_i
-                        else:
-                            B[i][:] = [1.0 / n_out] * n_out
-                total = agg_to_out.sum()
-                if total > 1e-10:
-                    ratios = agg_to_out / total
-                else:
-                    ratios = np.full(n_out, 1.0 / n_out)
-                for j, outlink_name in enumerate(node.outlinks):
-                    node.diverge_ratios[outlink_name] = ratios[j]
-                if B is not None and not strict:
-                    # coarse: all inlinks share the node-level ratios
-                    for i in range(len(node._inlink_list)):
-                        B[i][:] = ratios
+                        agg_to_out += np.maximum(send_d, 0.0) @ P
+                    total = agg_to_out.sum()
+                    if total > 1e-10:
+                        ratios = agg_to_out / total
+                    else:
+                        ratios = np.full(n_out, 1.0 / n_out)
+                    for j, outlink_name in enumerate(node.outlinks):
+                        node.diverge_ratios[outlink_name] = ratios[j]
+                    if B is not None:
+                        for i in range(len(node._inlink_list)):
+                            B[i][:] = ratios
 
             # Step 5: Node models -> aggregate inflow/outflow rates.
             # Origins also write their per-destination outlink inflows into all_ifd.
@@ -1947,7 +2111,10 @@ class World:
                 for inlink in node._inlink_list:
                     inlink.outflow_rate = demands[inlink]
             for node in other_nodes:
-                node.compute_transfer(T, demands, supplies)
+                if strict:
+                    s._duo_transfer_fifo(node, T, demands, supplies, route_P[node_name_to_idx[node.name]])
+                else:
+                    node.compute_transfer(T, demands, supplies)
 
             # Step 6: per-destination departures.
             # strict: FIFO from the cumulative curves, N_D^s(T+1) = N_U^s(tau) with N_U(tau) = N_D(T+1).
@@ -2040,6 +2207,40 @@ class World:
             route_P.append(P)
         return route_P
 
+    def _duo_transfer_fifo(s, node, t_index, demands, supplies, P):
+        """Node model of a node with inlinks and outlinks for DUO with node_fifo="strict".
+
+        Splits the sending cohort of each inlink into FIFO segments and solves the Incremental Node Model on them (``_inm_fifo``).
+        Sets the aggregate ``outflow_rate`` of the inlinks and ``inflow_rate`` of the outlinks.
+
+        Parameters
+        ----------
+        node : Node
+            Node with at least one inlink and one outlink.
+        t_index : int
+            Current timestep index.
+        demands : dict[Link, float]
+            Demand D_l for each link.
+        supplies : dict[Link, float]
+            Supply S_l for each link.
+        P : np.ndarray, shape (n_dests, n_out)
+            Routing matrix of this node from ``_duo_route_matrices``.
+        """
+        dt = s.DELTAT
+        inlinks = node._inlink_list
+        outlinks = [s.LINKS[li] for li in s._duo_node_outlink_ids[s._duo_node_idx[node.name]]]
+        ends = np.empty((len(inlinks), s.FIFO_SEGMENTS))
+        tf = np.empty((len(inlinks), s.FIFO_SEGMENTS, len(outlinks)))
+        for i, inlink in enumerate(inlinks):
+            ends[i], tf[i] = _cohort_segments(inlink.cum_arrival, inlink._ca_d, inlink.cum_departure[t_index],
+                                              inlink._cd_d[:, t_index], demands[inlink], dt, t_index, P, s.FIFO_SEGMENTS)
+        q_in, q_out = _inm_fifo(ends, tf, [l.merge_priority for l in inlinks],
+                                [supplies[l] for l in outlinks], node.flow_capacity)
+        for i, inlink in enumerate(inlinks):
+            inlink.outflow_rate = q_in[i]
+        for j, outlink in enumerate(outlinks):
+            outlink.inflow_rate = q_out[j]
+
     def _duo_transfer_origin(s, node, t_index, supplies, P):
         """Origin node transfer for DUO with a FIFO vertical queue.
 
@@ -2075,26 +2276,37 @@ class World:
         cum_dem[:, T1] = cum_dem[:, T] + dt * rate
         cum_dem_agg[T1] = cum_dem_agg[T] + dt * rate.sum()
 
-        # Sending cohort: queued vehicles plus the demand of this step, routed to outlinks
+        # Sending cohort: queued vehicles plus the demand of this step
         send_d = np.maximum(cum_dem[:, T1] - cum_out[:, T], 0.0)
-        out_demand = (send_d @ P) / dt  # (n_out,) veh/s
-        total_demand = out_demand.sum()
-
-        # Diverge rule: all outlink demands are scaled by the most restrictive supply ratio
-        if total_demand > 1e-15:
-            min_ratio = min(1.0, node.flow_capacity / total_demand)
+        N_out = cum_out[:, T].sum()
+        if s.NODE_FIFO == "strict":
+            # The vertical queue is the only inlink of the node model on FIFO segments
+            demand = max(cum_dem_agg[T1] - N_out, 0.0) / dt
+            ends, tf = _cohort_segments(cum_dem_agg, cum_dem, N_out, cum_out[:, T], demand, dt, T1, P, s.FIFO_SEGMENTS)
+            q_in, q_out = _inm_fifo(ends[None], tf[None], [1.0], [supplies[s.LINKS[li]] for li in oids],
+                                    node.flow_capacity)
+            flow = q_in[0]
             for j, li in enumerate(oids):
-                if out_demand[j] > 1e-15:
-                    min_ratio = min(min_ratio, supplies[s.LINKS[li]] / out_demand[j])
-            min_ratio = max(min_ratio, 0.0)
+                s.LINKS[li].inflow_rate = q_out[j]
         else:
-            min_ratio = 0.0
-        flow = total_demand * min_ratio
-        for j, li in enumerate(oids):
-            s.LINKS[li].inflow_rate = out_demand[j] * min_ratio
+            out_demand = (send_d @ P) / dt  # (n_out,) veh/s
+            total_demand = out_demand.sum()
+
+            # Diverge rule: all outlink demands are scaled by the most restrictive supply ratio
+            if total_demand > 1e-15:
+                min_ratio = min(1.0, node.flow_capacity / total_demand)
+                for j, li in enumerate(oids):
+                    if out_demand[j] > 1e-15:
+                        min_ratio = min(min_ratio, supplies[s.LINKS[li]] / out_demand[j])
+                min_ratio = max(min_ratio, 0.0)
+            else:
+                min_ratio = 0.0
+            flow = total_demand * min_ratio
+            for j, li in enumerate(oids):
+                s.LINKS[li].inflow_rate = out_demand[j] * min_ratio
 
         # Departure from the vertical queue: FIFO (strict) or proportional to the queued composition (coarse)
-        N_out_new = cum_out[:, T].sum() + flow * dt
+        N_out_new = N_out + flow * dt
         if s.NODE_FIFO == "strict":
             cum_out_new = _fifo_lookup(cum_dem_agg, cum_dem, N_out_new, T1)
         else:

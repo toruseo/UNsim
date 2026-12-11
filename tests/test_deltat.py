@@ -55,7 +55,7 @@ def _compare(factory, deltats, rel_tol=0.1):
 
 class TestDeltatAuto:
     def test_auto_single_link(self):
-        W = World(tmax=1000, print_mode=0)
+        W = World(tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("d", 1, 1)
         W.addLink("l", "o", "d", length=1000, free_flow_speed=20)
@@ -64,7 +64,7 @@ class TestDeltatAuto:
         assert W.DELTAT == 1000 / 20
 
     def test_auto_two_links_different_speed(self):
-        W = World(tmax=1000, print_mode=0)
+        W = World(tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("m", 1, 1)
         W.addNode("d", 2, 2)
@@ -75,7 +75,7 @@ class TestDeltatAuto:
         assert W.DELTAT == 50
 
     def test_auto_short_link(self):
-        W = World(tmax=1000, print_mode=0)
+        W = World(tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("m", 1, 1)
         W.addNode("d", 2, 2)
@@ -86,7 +86,7 @@ class TestDeltatAuto:
         assert W.DELTAT == 5
 
     def test_manual_deltat_respected(self):
-        W = World(deltat=10, tmax=1000, print_mode=0)
+        W = World(deltat=10, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("d", 1, 1)
         W.addLink("l", "o", "d", length=1000, free_flow_speed=20)
@@ -95,7 +95,7 @@ class TestDeltatAuto:
         assert W.DELTAT == 10
 
     def test_manual_deltat_too_large_raises(self):
-        W = World(deltat=100, tmax=1000, print_mode=0)
+        W = World(deltat=100, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("d", 1, 1)
         W.addLink("l", "o", "d", length=1000, free_flow_speed=20)
@@ -105,7 +105,7 @@ class TestDeltatAuto:
 
     def test_auto_freeflow_theory(self):
         """Auto deltat: 1-link free flow matches theory (tt=50, TTT=12500)."""
-        W = World(tmax=2000, print_mode=0)
+        W = World(tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("d", 1, 1)
         W.addLink("l", "o", "d", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -120,7 +120,7 @@ class TestDeltatAuto:
 
     def test_auto_bottleneck_theory(self):
         """Auto deltat: 2-link bottleneck matches theory."""
-        W = World(tmax=2000, print_mode=0)
+        W = World(tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("m", 1, 1)
         W.addNode("d", 2, 2)
@@ -136,7 +136,7 @@ class TestDeltatAuto:
 
     def test_auto_merge_theory(self):
         """Auto deltat: merge with priority 1:2 matches theory."""
-        W = World(tmax=1200, print_mode=0)
+        W = World(tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("o1", 0, 0)
         W.addNode("o2", 0, 2)
         W.addNode("m", 1, 1)
@@ -158,7 +158,7 @@ class TestDeltatAuto:
 
     def test_auto_diverge_theory(self):
         """Auto deltat: diverge split matches demand ratio."""
-        W = World(tmax=1200, print_mode=0, auto_diverge=True)
+        W = World(tmax=1200, print_mode=0, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
         W.addNode("o", 0, 0)
         W.addNode("m", 1, 1)
         W.addNode("d1", 2, 0)

@@ -28,7 +28,7 @@ from unsim.unsim_diff import (
 
 def make_ltm_world():
     """2-link bottleneck network for plain LTM simulation."""
-    W = World(name="", deltat=5, tmax=2000, print_mode=0)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 0.5, 0)
     W.addNode("dest", 1, 1)
@@ -40,7 +40,7 @@ def make_ltm_world():
 
 def make_duo_world():
     """2-route network with congestion for DUO route choice."""
-    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="duo")
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="duo", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid1", 0.5, 0)
     W.addNode("mid2", 0.5, 1)

@@ -59,7 +59,7 @@ def test_merge_fair_nocongestion():
     """Merge, equal priority, D1+D2 < S.
     Theory: q1=0.3, q2=0.3, q3=0.6. All free flow.
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -99,7 +99,7 @@ def test_merge_fair_congestion():
     q2 = mid{0.5, 0.3, 0.4} = 0.4
     q3 = 0.8
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -133,7 +133,7 @@ def test_merge_unfair():
     q2 = mid{0.5, 0.3, 0.48} = 0.48
     q3 = 0.8
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -164,7 +164,7 @@ def test_merge_veryunfair():
     q2 = mid{0.5, 0.3, 0.7921} = 0.5  (=D2, link2 free flow)
     q3 = 0.8
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -194,7 +194,7 @@ def test_merge_flowcheck_priority_1to2():
     q2 = mid{0.8, 0, 0.5333} = 0.5333
     q3 = 0.8
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -223,7 +223,7 @@ def test_merge_flowcheck_priority_1to5():
     q2 = 0.8*5/6 = 0.6667
     q3 = 0.8
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -251,7 +251,7 @@ def test_merge_one_free_one_congested():
     q2 = mid{0.7, 0.5, 0.4} = 0.5  (link2 congested)
     q3 = 0.8
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -286,7 +286,7 @@ def test_diverge_nocongestion():
     Theory: beta2=beta3=0.5, D=0.6
     q1=0.6, q2=0.3, q3=0.3. All free flow.
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -320,7 +320,7 @@ def test_diverge_unequal_split():
     """Diverge, unequal split (0.2:0.4), no congestion.
     Theory: beta2=1/3, beta3=2/3, q1=0.6, q2=0.2, q3=0.4.
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -350,7 +350,7 @@ def test_diverge_capacity_in_congestion():
     q1 = min{0.7, 0.2/(4/7), 0.8/(3/7)} = min{0.7, 0.35, 1.867} = 0.35
     q_link2 = 0.2, q_link3 = 0.15.
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -384,7 +384,7 @@ def test_diverge_capacity_in_nocongestion():
     S_link2 = 0.2. q1=min{0.5, 0.2/0.4, 0.8/0.6}=min{0.5, 0.5, 1.33}=0.5.
     q2=0.2, q3=0.3. All free flow.
     """
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -412,7 +412,7 @@ def test_diverge_capacity_in_nocongestion():
 
 def test_flow_conservation_merge():
     """Verify cum_departure of inlinks = cum_arrival of outlink at every timestep."""
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
@@ -432,7 +432,7 @@ def test_flow_conservation_merge():
         assert abs(outflow - inflow) < 1e-6, f"Flow conservation violated at t={t}"
 def test_flow_conservation_diverge():
     """Verify cum_departure of inlink = sum of cum_arrival of outlinks at every timestep."""
-    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True)
+    W = World(name="", deltat=5, tmax=1200, print_mode=0, save_mode=1, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -475,7 +475,7 @@ def _avg_inflow(link, t1, t2):
 
 def test_manual_diverge_equal_split():
     """Manual diverge_ratio: 50/50 split."""
-    W = World(deltat=5, tmax=1200, print_mode=0)
+    W = World(deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, diverge_ratio={"link2": 0.5, "link3": 0.5})
     W.addNode("dest1", 2, 0)
@@ -491,7 +491,7 @@ def test_manual_diverge_equal_split():
 
 def test_manual_diverge_unequal_split():
     """Manual diverge_ratio: 30/70 split."""
-    W = World(deltat=5, tmax=1200, print_mode=0)
+    W = World(deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, diverge_ratio={"link2": 0.3, "link3": 0.7})
     W.addNode("dest1", 2, 0)
@@ -507,7 +507,7 @@ def test_manual_diverge_unequal_split():
 
 def test_manual_diverge_supply_constrained():
     """Manual diverge with capacity_in causing congestion."""
-    W = World(deltat=5, tmax=1200, print_mode=0)
+    W = World(deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, diverge_ratio={"link2": 0.5, "link3": 0.5})
     W.addNode("dest1", 2, 0)
@@ -523,7 +523,7 @@ def test_manual_diverge_supply_constrained():
 
 def test_manual_diverge_flow_conservation():
     """Flow conservation at diverge node with manual ratios."""
-    W = World(deltat=5, tmax=1200, print_mode=0)
+    W = World(deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, diverge_ratio={"link2": 0.4, "link3": 0.6})
     W.addNode("dest1", 2, 0)
@@ -539,7 +539,7 @@ def test_manual_diverge_flow_conservation():
 
 def test_absorption_full():
     """absorption_ratio=1.0: all traffic absorbed at intermediate node."""
-    W = World(deltat=5, tmax=2000, print_mode=0)
+    W = World(deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, absorption_ratio=1.0)
     W.addNode("dest", 2, 2)
@@ -553,7 +553,7 @@ def test_absorption_full():
 
 def test_absorption_partial():
     """absorption_ratio=0.5: half absorbed, half passes through."""
-    W = World(deltat=5, tmax=1200, print_mode=0)
+    W = World(deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, absorption_ratio=0.5)
     W.addNode("dest", 2, 2)
@@ -567,7 +567,7 @@ def test_absorption_partial():
 
 def test_manual_vs_auto_diverge():
     """Manual diverge_ratio={0.5, 0.5} matches auto_diverge with equal demands."""
-    W1 = World(deltat=5, tmax=1200, print_mode=0)
+    W1 = World(deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
     W1.addNode("o", 0, 0)
     W1.addNode("m", 1, 1, diverge_ratio={"l2": 0.5, "l3": 0.5})
     W1.addNode("d1", 2, 0); W1.addNode("d2", 2, 2)
@@ -577,7 +577,7 @@ def test_manual_vs_auto_diverge():
     W1.adddemand("o", "d1", 0, 1000, 0.3); W1.adddemand("o", "d2", 0, 1000, 0.3)
     W1.exec_simulation(); W1.analyzer.basic_analysis()
 
-    W2 = World(deltat=5, tmax=1200, print_mode=0, auto_diverge=True)
+    W2 = World(deltat=5, tmax=1200, print_mode=0, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
     W2.addNode("o", 0, 0); W2.addNode("m", 1, 1)
     W2.addNode("d1", 2, 0); W2.addNode("d2", 2, 2)
     W2.addLink("l1", "o", "m", length=1000, free_flow_speed=20, jam_density=0.2)
@@ -623,7 +623,7 @@ def _build_flotterod(W, sw_capacity=1400/3600):
 
 def test_inm_uncongested():
     """Floetteroed Table 1: uncongested 3x3 intersection."""
-    W = World(deltat=5, tmax=3000, print_mode=0)
+    W = World(deltat=5, tmax=3000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     _build_flotterod(W)
     d_PS, d_PE, d_PN = 600/3600, 100/3600, 600/3600
     W.adddemand("O_S", "D_N", 0, 2000, d_PS)
@@ -640,7 +640,7 @@ def test_inm_uncongested():
 
 def test_inm_congested():
     """Floetteroed Table 2: congested (S_W capacity=400/3600)."""
-    W = World(deltat=5, tmax=3000, print_mode=0)
+    W = World(deltat=5, tmax=3000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     _build_flotterod(W, sw_capacity=400/3600)
     W.adddemand("O_S", "D_N", 0, 2000, 600/3600)
     W.adddemand("O_E", "D_W", 0, 2000, 100/3600)
@@ -657,7 +657,7 @@ def test_inm_congested():
 
 def test_inm_flow_conservation():
     """Flow conservation at INM node."""
-    W = World(deltat=5, tmax=3000, print_mode=0)
+    W = World(deltat=5, tmax=3000, print_mode=0, route_choice="fix", duo_travel_time="instant")
     _build_flotterod(W, sw_capacity=400/3600)
     W.adddemand("O_S", "D_N", 0, 2000, 600/3600)
     W.adddemand("O_E", "D_W", 0, 2000, 100/3600)

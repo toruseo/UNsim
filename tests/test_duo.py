@@ -26,7 +26,7 @@ from unsim import *
 # Scenario builders
 # ================================================================
 
-def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="strict"):
+def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="strict", duo_travel_time="instant"):
     """Build the Kuwahara & Akamatsu (2001) Fig. 5 network.
 
     Parameters
@@ -37,8 +37,11 @@ def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="stric
         Temperature for duo_logit (ignored for duo).
     node_fifo : str
         "strict" or "coarse".
+    duo_travel_time : str
+        "instant" or "average".
     """
-    kwargs = {"tmax": 5*3600, "print_mode": 0, "route_choice": route_choice, "node_fifo": node_fifo}
+    kwargs = {"tmax": 5*3600, "print_mode": 0, "route_choice": route_choice, "node_fifo": node_fifo,
+              "duo_travel_time": duo_travel_time}
     if route_choice == "duo_logit":
         kwargs["logit_temperature"] = logit_temperature
     W = World(**kwargs)
@@ -194,7 +197,7 @@ def _build_time_separated(node_fifo="strict"):
     D1 vehicles enter during [0, 600), D2 vehicles during [600, 1200).
     Under FIFO no D2 vehicle can leave link "in" before all 180 D1 vehicles have left.
     """
-    W = World(tmax=4000, deltat=10, print_mode=0, route_choice="duo", node_fifo=node_fifo)
+    W = World(tmax=4000, deltat=10, print_mode=0, route_choice="duo", node_fifo=node_fifo, duo_travel_time="instant")
     for n in ["O", "M", "D1", "D2"]:
         W.addNode(n, 0, 0)
     W.addLink("in", "O", "M", length=3000, free_flow_speed=10, backward_wave_speed=5, capacity=0.5)
@@ -211,7 +214,7 @@ def _build_general_node():
     O1 -> X (in1), O2 -> X (in2), X -> D1 (o1), X -> D2 (o2, capacity 0.05).
     in1 carries only D1 vehicles, so the bottleneck on o2 must not block in1.
     """
-    W = World(tmax=3000, deltat=10, print_mode=0, route_choice="duo")
+    W = World(tmax=3000, deltat=10, print_mode=0, route_choice="duo", duo_travel_time="instant")
     for n in ["O1", "O2", "X", "D1", "D2"]:
         W.addNode(n, 0, 0)
     W.addLink("in1", "O1", "X", length=1000, free_flow_speed=10, backward_wave_speed=5, capacity=0.5)
@@ -225,13 +228,32 @@ def _build_general_node():
 
 def _build_origin_bottleneck():
     """Origin whose outlink capacity (0.5) is below the demand rate (1.0)."""
-    W = World(tmax=2000, deltat=10, print_mode=0, route_choice="duo")
+    W = World(tmax=2000, deltat=10, print_mode=0, route_choice="duo", duo_travel_time="instant")
     for n in ["O", "M", "D"]:
         W.addNode(n, 0, 0)
     W.addLink("a", "O", "M", length=1000, free_flow_speed=20, backward_wave_speed=5, capacity=0.5)
     W.addLink("b", "M", "D", length=1000, free_flow_speed=20, backward_wave_speed=5, capacity=0.2)
     W.adddemand("O", "D", 0, 1000, 1.0)
     return W
+
+
+def _run_recording_supplies(W):
+    """Run W and return the supply of every link at every timestep, shape (n_links, TSIZE)."""
+    from unsim.unsim import Link
+    rec = {}
+    orig = Link.compute_supply
+
+    def recording(link, t_index):
+        S = orig(link, t_index)
+        rec[(link.id, t_index)] = S
+        return S
+
+    Link.compute_supply = recording
+    try:
+        W.exec_simulation()
+    finally:
+        Link.compute_supply = orig
+    return np.array([[rec[(l.id, t)] for t in range(W.TSIZE)] for l in W.LINKS])
 
 
 def _inverse_cumulative(cum_agg, value):
@@ -302,6 +324,52 @@ class TestFIFO:
         total = W.get_node("O").demand_queue + on_links + W.get_node("D").absorbed_count
         assert abs(total - 1000) < 1e-6
 
+    def test_inm_fifo_front_of_cohort_sets_the_flow(self):
+        """The node model follows the composition of the vehicles that leave, not of the whole cohort.
+
+        Cohort of 10 vehicles in two segments of 5; outlink a has supply 2, outlink b is free.
+        Front segment to a: 2 vehicles leave, all into a.
+        Front segment to b: the 5 vehicles to b and 2 of the vehicles to a leave.
+        """
+        from unsim.unsim import _inm_fifo
+        ends = np.array([[5.0, 10.0]])
+        to_a, to_b = [1.0, 0.0], [0.0, 1.0]
+        q_in, q_out = _inm_fifo(ends, np.array([[to_a, to_b]]), [1.0], [2.0, 100.0], 1e10)
+        np.testing.assert_allclose(q_in, [2.0])
+        np.testing.assert_allclose(q_out, [2.0, 0.0])
+        q_in, q_out = _inm_fifo(ends, np.array([[to_b, to_a]]), [1.0], [2.0, 100.0], 1e10)
+        np.testing.assert_allclose(q_in, [7.0])
+        np.testing.assert_allclose(q_out, [2.0, 5.0])
+
+    def test_cohort_segments_split_and_single(self):
+        """A cohort of 5 vehicles to outlink a followed by 5 to outlink b, with supply 2 on a.
+
+        Two segments: the node model sees the front segment and 2 vehicles leave.
+        One segment (fifo_segments=1): the node model sees the mean composition (1/2, 1/2) and 4 vehicles leave.
+        """
+        from unsim.unsim import _cohort_segments, _inm_fifo
+        cum_d = np.array([[0.0, 5.0, 5.0], [0.0, 0.0, 5.0]])  # (n_dests, T+1)
+        cum_agg = cum_d.sum(axis=0)
+        P = np.eye(2)
+        for n_seg, tf_expected, q_expected in ((2, [[1.0, 0.0], [0.0, 1.0]], 2.0), (1, [[0.5, 0.5]], 4.0)):
+            ends, tf = _cohort_segments(cum_agg, cum_d, 0.0, np.zeros(2), 10.0, 1.0, 2, P, n_seg)
+            np.testing.assert_allclose(ends, [5.0, 10.0][2 - n_seg:])
+            np.testing.assert_allclose(tf, tf_expected)
+            q_in, _ = _inm_fifo(ends[None], tf[None], [1.0], [2.0, 100.0], 1e10)
+            np.testing.assert_allclose(q_in, [q_expected])
+
+    def test_invalid_fifo_segments(self):
+        with pytest.raises(ValueError):
+            World(tmax=100, print_mode=0, route_choice="duo", fifo_segments=0, duo_travel_time="instant")
+
+    @pytest.mark.parametrize("scenario", ["time_separated", "general_node", "kuwahara_duo", "kuwahara_logit", "grid_logit"])
+    def test_inflow_within_supply(self, scenario):
+        """No link receives more than its supply, also in the steps in which the destination composition of a cohort changes."""
+        W = _EQUIV_SCENARIOS[scenario]()
+        supplies = _run_recording_supplies(W)
+        inflow = np.diff(np.array([l.cum_arrival for l in W.LINKS]), axis=1) / W.DELTAT
+        assert np.all(inflow <= supplies + 1e-9)
+
 
 # ================================================================
 # JAX DUO logit tests
@@ -321,7 +389,7 @@ class TestCoarse:
 
     def test_invalid_option(self):
         with pytest.raises(ValueError):
-            World(tmax=100, print_mode=0, route_choice="duo", node_fifo="loose")
+            World(tmax=100, print_mode=0, route_choice="duo", node_fifo="loose", duo_travel_time="instant")
 
     @pytest.mark.parametrize("route_choice", ["aon", "duo", "duo_multipoint", "duo_logit"])
     def test_runs_and_conserves(self, route_choice):
@@ -347,7 +415,7 @@ class TestCoarse:
         assert np.any((cd2 > 1e-6) & (cd1 < 180 - 1.0))
 
     def test_strict_is_default(self):
-        W = World(tmax=100, print_mode=0, route_choice="duo")
+        W = World(tmax=100, print_mode=0, route_choice="duo", duo_travel_time="instant")
         assert W.NODE_FIFO == "strict"
 
 
@@ -358,6 +426,15 @@ def _build_grid_logit():
     return W
 
 
+def _single_segment(build):
+    """Scenario builder with fifo_segments = 1 (each sending cohort is one segment)."""
+    def build_single():
+        W = build()
+        W.FIFO_SEGMENTS = 1
+        return W
+    return build_single
+
+
 _EQUIV_SCENARIOS = {
     "kuwahara_duo": lambda: _build_kuwahara("duo"),
     "kuwahara_logit": lambda: _build_kuwahara("duo_logit"),
@@ -366,6 +443,9 @@ _EQUIV_SCENARIOS = {
     "origin_bottleneck": _build_origin_bottleneck,
     "grid_duo": lambda: _build_grid(),  # defined below
     "grid_logit": _build_grid_logit,
+    "time_separated_1seg": _single_segment(_build_time_separated),
+    "kuwahara_logit_1seg": _single_segment(lambda: _build_kuwahara("duo_logit")),
+    "grid_logit_1seg": _single_segment(_build_grid_logit),
 }
 
 
@@ -432,19 +512,77 @@ class TestFIFOJAX:
         t_lo = t_d[t_max - 1, 2]
         np.testing.assert_allclose(np.asarray(ty[2]), t_lo + np.array([0.0, 1.0]) * (t_v[2] - t_lo.sum()), atol=1e-5)
 
-    def test_cohort_lookup_takes_segment_before_grid_value(self):
-        """For the sending cohort (follow_rank=False) a rank on a grid value takes the derivative of the segment before it.
+    def test_inm_fifo_matches_python(self):
+        """The JAX node model on FIFO segments reproduces ``unsim._inm_fifo`` on random nodes (3 inlinks, 3 outlinks, 4 segments)."""
+        from unsim.unsim import _inm_fifo
+        from unsim.unsim_diff import _inm_fifo_batch
+        rng = np.random.default_rng(0)
+        solve = jax.jit(_inm_fifo_batch)
+        for _ in range(50):
+            ends = np.cumsum(rng.uniform(0.0, 0.3, size=(3, 4)) * (rng.uniform(size=(3, 4)) < 0.8), axis=1)
+            tf = rng.dirichlet(np.ones(4), size=(3, 4))[:, :, :3] * (rng.uniform(size=(3, 4, 3)) < 0.7)
+            alpha = rng.uniform(0.5, 2.0, size=3)
+            sup = rng.uniform(0.0, 0.6, size=3)
+            q_py, _ = _inm_fifo(ends, tf, alpha, sup, 1e10)
+            q_jax = solve(jnp.asarray(ends, jnp.float32)[None], jnp.asarray(tf, jnp.float32)[None], jnp.asarray(alpha, jnp.float32)[None],
+                          jnp.asarray(sup, jnp.float32)[None], jnp.full(1, 1e10, jnp.float32), jnp.ones((1, 3), bool), jnp.ones((1, 3), bool))[0]
+            np.testing.assert_allclose(np.asarray(q_jax), q_py, atol=1e-5)
 
-        The value is the same as with the segment after it.
+    def test_inm_fifo_zero_demand_derivative(self):
+        """An inlink without demand sends nothing, and its outflow has the derivative of its demand unless an outlink has no supply."""
+        from unsim.unsim_diff import _inm_fifo_batch
+        tf = jnp.ones((1, 1, 4, 1), jnp.float32)
+
+        def outflow(demand, supply):
+            return _inm_fifo_batch(jnp.full((1, 1, 4), demand), tf, jnp.ones((1, 1), jnp.float32), supply[None, None], jnp.full(1, 1e10, jnp.float32),
+                                   jnp.ones((1, 1), bool), jnp.ones((1, 1), bool))[0, 0]
+
+        for supply, expected in ((0.5, 1.0), (0.0, 0.0)):
+            q, g = jax.value_and_grad(outflow)(jnp.float32(0.0), jnp.float32(supply))
+            assert float(q) == 0.0
+            assert float(g) == expected
+
+    def test_inm_fifo_coinciding_segment_ends(self):
+        """Segment ends of two inlinks that coincide before an outlink fills do not affect the derivatives.
+
+        Both inlinks send a first segment to outlink a and then a second segment to outlink b, with equal priorities.
+        Outlink b fills at the step theta with (theta - e0) + (theta - e1) = supply of b, where e0 and e1 are the ends of the first segments.
+        Both outflows equal theta, so that their derivatives with respect to e0 and to the supply are 1/2, also where e0 = e1.
         """
-        from unsim.unsim_diff import _fifo_lookup_batch
+        from unsim.unsim_diff import _inm_fifo_batch
+        tf = jnp.asarray(np.array([[[1.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [0.0, 1.0]]], np.float32))[None]
+
+        def outflows(first_end, supply_b):
+            ends = jnp.stack([jnp.stack([first_end, jnp.float32(0.5)]), jnp.array([0.125, 0.5], jnp.float32)])[None]
+            return _inm_fifo_batch(ends, tf, jnp.ones((1, 2), jnp.float32), jnp.stack([jnp.float32(10.0), supply_b])[None],
+                                   jnp.full(1, 1e10, jnp.float32), jnp.ones((1, 2), bool), jnp.ones((1, 2), bool))[0]
+
+        q = outflows(jnp.float32(0.125), jnp.float32(0.25))
+        np.testing.assert_allclose(np.asarray(q), [0.25, 0.25], atol=1e-6)
+        for jac in (jax.jacfwd, jax.jacrev):
+            d_end, d_sup = jac(outflows, argnums=(0, 1))(jnp.float32(0.125), jnp.float32(0.25))
+            np.testing.assert_allclose(np.asarray(d_end), [0.5, 0.5], atol=1e-6)
+            np.testing.assert_allclose(np.asarray(d_sup), [0.5, 0.5], atol=1e-6)
+
+    def test_cohort_segments_end_on_grid_value(self):
+        """A sending cohort that ends on a grid value of the arrival curve ends in the arrival segment before it.
+
+        The segment that ends there takes the derivative of the demand, and the per-destination counts at the end of the cohort take the derivative of the composition before the grid value.
+        """
+        from unsim.unsim_diff import _cohort_segments_batch
         inc = np.array([[1, 0], [1, 0], [0, 1], [0, 1]], dtype=np.float32)  # two steps of destination 1, then two of destination 2
         cum_d = np.concatenate([np.zeros((1, 2), np.float32), np.cumsum(inc, axis=0)])[:, None, :]  # (T+1, n, k)
         cum_agg = cum_d.sum(axis=2).T
-        y, ty = jax.jvp(lambda v: _fifo_lookup_batch(jnp.asarray(cum_agg), jnp.asarray(cum_d), v, 4, follow_rank=False),
-                        (jnp.array([2.0]),), (jnp.array([1.0]),))
-        np.testing.assert_allclose(np.asarray(y), [[2.0, 0.0]])
-        np.testing.assert_allclose(np.asarray(ty), [[1.0, 0.0]])
+        (ends, counts), (t_ends, t_counts) = jax.jvp(
+            lambda d: _cohort_segments_batch(jnp.asarray(cum_agg), jnp.asarray(cum_d), jnp.array([0.0]), jnp.zeros((1, 2)),
+                                             d, 1.0, 4, 4),
+            (jnp.array([2.0]),), (jnp.array([1.0]),))
+        np.testing.assert_allclose(np.asarray(ends[0, :2]), [1.0, 2.0])
+        np.testing.assert_allclose(np.asarray(t_ends[0, :2]), [0.0, 1.0])
+        np.testing.assert_allclose(np.asarray(ends[0, -1]), 2.0)
+        np.testing.assert_allclose(np.asarray(counts[0, :2]), [[1.0, 0.0], [1.0, 0.0]])
+        np.testing.assert_allclose(np.asarray(counts[0, -1]), [0.0, 0.0])
+        np.testing.assert_allclose(np.asarray(t_counts[0, -1]), [1.0, 0.0])
 
     def test_cohort_boundary_derivative_within_one_sided(self):
         """d TTT / d q* of link "in" (time-separated scenario) lies between the float64 one-sided differences.
@@ -453,7 +591,7 @@ class TestFIFOJAX:
         Taking the composition after it (D2 vehicles) gave -63179, outside [D-, D+] = [-62895.5, 81.3].
         """
         def ttt_np(dq):
-            W = World(tmax=4000, deltat=10, print_mode=0, route_choice="duo", node_fifo="strict")
+            W = World(tmax=4000, deltat=10, print_mode=0, route_choice="duo", node_fifo="strict", duo_travel_time="instant")
             for n in ["O", "M", "D1", "D2"]:
                 W.addNode(n, 0, 0)
             q = 0.5 + dq  # kappa = 0.15 fixed, w derived as in Params
@@ -503,7 +641,7 @@ def _build_merge(node_fifo):
     -------
     World
     """
-    W = World(tmax=2000, deltat=5, print_mode=0, route_choice="duo", node_fifo=node_fifo)
+    W = World(tmax=2000, deltat=5, print_mode=0, route_choice="duo", node_fifo=node_fifo, duo_travel_time="instant")
     for n, x, y in (("orig1", 0, 0), ("orig2", 0, 2), ("merge", 1, 1), ("dest", 2, 1)):
         W.addNode(n, x, y)
     for name, a, b in (("link1", "orig1", "merge"), ("link2", "orig2", "merge"), ("link3", "merge", "dest")):
@@ -597,6 +735,103 @@ class TestCoarseJAX:
             np.testing.assert_allclose(cdd.sum(axis=1), cd, atol=1e-5 * ca.max())
 
 
+def _build_kuwahara_dt30(route_choice, duo_travel_time="average"):
+    """Kuwahara network with deltat = 30 s, so that one route update interval (300 s) holds 10 steps."""
+    W = _build_kuwahara(route_choice, duo_travel_time=duo_travel_time)
+    W.DELTAT = 30
+    return W
+
+
+class TestAverageTravelTime:
+    """duo_travel_time="average": route choice on link travel times averaged since the previous route update."""
+
+    def test_invalid_option(self):
+        with pytest.raises(ValueError):
+            World(tmax=100, print_mode=0, route_choice="duo", duo_travel_time="mean")
+
+    def test_defaults(self):
+        W = World(tmax=100, print_mode=0)
+        assert W.ROUTE_CHOICE == "duo_logit"
+        assert W.DUO_TRAVEL_TIME == "average"
+        _, config = world_to_jax(_build_kuwahara_dt30(None, duo_travel_time="average"))
+        assert config.use_logit and config.tt_average
+
+    @pytest.mark.parametrize("route_choice", ["duo", "duo_multipoint"])
+    def test_route_choice_uses_interval_mean(self, route_choice):
+        """The travel times passed to the shortest path search equal the mean of the instantaneous travel times over the steps since the previous route update."""
+        W = _build_kuwahara_dt30(route_choice)
+        W.finalize_scenario()
+        calls = []
+        orig = W._duo_shortest_trees
+
+        def recording(t_seconds, link_tt_arr=None):
+            calls.append((W.T, link_tt_arr.copy()))
+            return orig(t_seconds, link_tt_arr)
+
+        W._duo_shortest_trees = recording
+        W.exec_simulation()
+        R = max(1, int(300 / W.DELTAT))
+        assert [T for T, _ in calls] == list(range(0, W.TSIZE, R))
+        differs_from_instant = False
+        for T, used in calls:
+            steps = range(max(T - R + 1, 0), T + 1)
+            samples = np.array([W._duo_link_tt(t * W.DELTAT) for t in steps])
+            np.testing.assert_allclose(used, samples.mean(axis=0), rtol=1e-10)
+            differs_from_instant |= not np.allclose(used, samples[-1], rtol=1e-6)
+        assert differs_from_instant
+
+    @pytest.mark.parametrize("route_choice", ["duo", "duo_multipoint", "duo_logit"])
+    def test_runs_and_conserves(self, route_choice):
+        W = _build_kuwahara_dt30(route_choice)
+        W.exec_simulation()
+        W.analyzer.basic_analysis()
+        remaining = sum(n.demand_queue for n in W.NODES) + \
+            sum(l.cum_arrival[-1] - l.cum_departure[-1] for l in W.LINKS)
+        assert abs(W.analyzer.trip_completed + remaining - W.analyzer.trip_all) < 1e-3
+
+    def test_aon_unaffected(self):
+        results = []
+        for mode in ["instant", "average"]:
+            W = _build_kuwahara("aon", duo_travel_time=mode)
+            W.exec_simulation()
+            results.append(np.array([l.cum_arrival for l in W.LINKS]))
+        np.testing.assert_array_equal(results[0], results[1])
+
+    @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
+    @pytest.mark.parametrize("route_choice", ["duo", "duo_multipoint", "duo_logit"])
+    @pytest.mark.parametrize("differentiable", [True, False])
+    def test_jax_matches_python(self, route_choice, differentiable):
+        W = _build_kuwahara_dt30(route_choice)
+        W.exec_simulation()
+        ca_py = np.array([l.cum_arrival for l in W.LINKS])
+        cd_py = np.array([l.cum_departure for l in W.LINKS])
+
+        params, config = world_to_jax(_build_kuwahara_dt30(route_choice))
+        assert config.tt_average
+        state = simulate_duo(params, config, differentiable=differentiable)
+        tol = 1e-5 * ca_py.max()
+        np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol)
+        np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol)
+
+    @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
+    def test_jax_interval_one_equals_instant(self):
+        """With a route update at every step the interval holds one sample, so both options coincide."""
+        states = []
+        for mode in ["instant", "average"]:
+            params, config = world_to_jax(_build_kuwahara_dt30("duo", duo_travel_time=mode))
+            config = config._replace(route_update_interval=1)
+            states.append(simulate_duo(params, config, differentiable=False))
+        np.testing.assert_array_equal(np.asarray(states[0].cum_arrival), np.asarray(states[1].cum_arrival))
+
+    @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
+    def test_jax_grad_finite(self):
+        params, config = world_to_jax(_build_kuwahara_dt30("duo_logit"))
+        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
+        assert jnp.all(jnp.isfinite(g.od_demand_rate))
+        assert jnp.all(jnp.isfinite(g.q_star))
+        assert float(jnp.abs(g.q_star).max()) > 0.0
+
+
 @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
 class TestDUOLogitJAX:
     """JAX duo_logit: numerical agreement and gradient support."""
@@ -629,7 +864,7 @@ class TestDUOLogitJAX:
     def test_grad_toll_nonzero(self):
         """Toll gradient is non-zero for duo_logit."""
         W = World(tmax=3600, print_mode=0, route_choice="duo_logit",
-                  logit_temperature=60.0)
+                  logit_temperature=60.0, duo_travel_time="instant")
         W.addNode("O", 0, 0)
         W.addNode("D", 1, 0)
         W.addLink("a", "O", "D", length=1000, free_flow_speed=25,
@@ -642,6 +877,28 @@ class TestDUOLogitJAX:
         assert jnp.all(jnp.isfinite(grads.toll))
         assert float(jnp.linalg.norm(grads.toll)) > 1e-6
 
+    def test_bellman_ford_derivative_matches_unrolled(self):
+        """Tree-based derivative of bellman_ford_reverse equals AD through the relaxation iterations.
+
+        6x6 grid with random link costs (no equal-cost paths, iterations converged).
+        The values are identical, and the Jacobian of the distances in reverse and forward mode equals
+        the reverse-mode Jacobian of the unrolled iterations, whose entries are 0 or 1.
+        """
+        from unsim.unsim_diff import bellman_ford_reverse, _bellman_ford_relax
+        _, config = world_to_jax(_build_grid())
+        link_tt = jnp.asarray(np.random.default_rng(0).uniform(50.0, 150.0, config.n_links), dtype=config.dtype)
+        dest_id = int(config.dest_node_ids[0])
+        dist, pred = bellman_ford_reverse(link_tt, dest_id, config)
+        dist_ref, pred_ref = _bellman_ford_relax(link_tt, dest_id, config)
+        np.testing.assert_array_equal(np.asarray(dist), np.asarray(dist_ref))
+        np.testing.assert_array_equal(np.asarray(pred), np.asarray(pred_ref))
+        jac_ref = np.asarray(jax.jacrev(lambda c: _bellman_ford_relax(c, dest_id, config)[0])(link_tt))
+        jac_rev = np.asarray(jax.jacrev(lambda c: bellman_ford_reverse(c, dest_id, config)[0])(link_tt))
+        jac_fwd = np.asarray(jax.jacfwd(lambda c: bellman_ford_reverse(c, dest_id, config)[0])(link_tt))
+        assert jac_ref.sum() > config.n_nodes
+        np.testing.assert_array_equal(jac_rev, jac_ref)
+        np.testing.assert_array_equal(jac_fwd, jac_ref)
+
 
 # ================================================================
 # Dynamic congestion pricing (toll) tests
@@ -650,7 +907,7 @@ class TestDUOLogitJAX:
 def _build_two_route(toll_a=None, toll_b=None,
                      u_a=20, u_b=20, tmax=3600, demand_flow=0.2):
     """Build 2-route parallel network with optional toll."""
-    W = World(tmax=tmax, print_mode=0, route_choice="duo")
+    W = World(tmax=tmax, print_mode=0, route_choice="duo", duo_travel_time="instant")
     W.addNode("O", 0, 0)
     W.addNode("D", 1, 0)
     W.addLink("link_a", "O", "D", length=1000, free_flow_speed=u_a,
@@ -691,7 +948,7 @@ class TestTollPython:
 
     def test_time_varying_toll(self):
         mid = 1800
-        W = World(tmax=3600, print_mode=0, route_choice="duo")
+        W = World(tmax=3600, print_mode=0, route_choice="duo", duo_travel_time="instant")
         W.addNode("O", 0, 0); W.addNode("D", 1, 0)
         W.addLink("link_a", "O", "D", length=1000, free_flow_speed=20,
                   congestion_pricing=lambda t: 200 if t < mid else 0)
@@ -757,6 +1014,100 @@ class TestTollJAX:
         assert jnp.all(params.toll[1] == 0.0)
 
 
+def _build_two_dest(route_choice):
+    """Two parallel links O -> M (a faster than b), then one link to each of two destinations."""
+    W = World(tmax=3600, print_mode=0, route_choice=route_choice,
+              logit_temperature=60.0, duo_travel_time="instant")
+    W.addNode("O", 0, 0)
+    W.addNode("M", 1, 0)
+    W.addNode("D1", 2, 1)
+    W.addNode("D2", 2, -1)
+    W.addLink("a", "O", "M", length=1000, free_flow_speed=25)
+    W.addLink("b", "O", "M", length=1000, free_flow_speed=20)
+    W.addLink("m1", "M", "D1", length=500, free_flow_speed=20)
+    W.addLink("m2", "M", "D2", length=500, free_flow_speed=20)
+    W.adddemand("O", "D1", 0, 3600, 0.1)
+    W.adddemand("O", "D2", 0, 3600, 0.1)
+    return W
+
+
+def _dest_toll_on_a(W, params, config, value):
+    """Destination-specific toll: ``value`` on link a for destination D1 only.
+
+    Returns
+    -------
+    (jnp.ndarray, int, int)
+        Toll (n_dests, n_links, n_toll_steps) and the destination indices of D1 and D2.
+    """
+    dest_ids = np.asarray(config.dest_node_ids)
+    d1 = int(np.argmax(dest_ids == W.NODES_NAME_DICT["D1"].id))
+    d2 = int(np.argmax(dest_ids == W.NODES_NAME_DICT["D2"].id))
+    toll = jnp.zeros((config.n_dests,) + params.toll.shape,
+                     dtype=params.toll.dtype).at[d1, 0, :].set(value)
+    return toll, d1, d2
+
+
+@pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
+class TestDestTollJAX:
+    """Destination-specific toll (n_dests, n_links, n_toll_steps) in JAX DUO."""
+
+    @pytest.mark.parametrize("route_choice", ["duo", "duo_logit"])
+    @pytest.mark.parametrize("differentiable", [True, False])
+    def test_same_toll_for_all_dests_matches_link_toll(self, route_choice, differentiable):
+        """A toll repeated over the destination axis gives the state of the link toll."""
+        W = _build_two_dest(route_choice)
+        params, config = world_to_jax(W)
+        toll2 = params.toll.at[0, :].set(30.0)
+        toll3 = jnp.broadcast_to(toll2, (config.n_dests,) + toll2.shape)
+        s2 = simulate_duo(params._replace(toll=toll2), config, differentiable=differentiable)
+        s3 = simulate_duo(params._replace(toll=toll3), config, differentiable=differentiable)
+        np.testing.assert_allclose(np.asarray(s3.cum_arrival), np.asarray(s2.cum_arrival), atol=1e-4)
+
+    def test_hard_duo_reroutes_only_tolled_destination(self):
+        """Hard DUO: D1 traffic leaves the tolled link a, D2 traffic stays on it."""
+        W = _build_two_dest("duo")
+        params, config = world_to_jax(W)
+        toll, d1, d2 = _dest_toll_on_a(W, params, config, 100.0)
+        state = simulate_duo(params._replace(toll=toll), config)
+        arr = np.asarray(state.cum_arrival_d[:, :, -1])  # (n_links, n_dests)
+        assert arr[0, d1] < 1e-3 and equal_tolerance(arr[1, d1], 360.0, rel_tol=0.01)
+        assert arr[1, d2] < 1e-3 and equal_tolerance(arr[0, d2], 360.0, rel_tol=0.01)
+
+    def test_logit_shifts_only_tolled_destination(self):
+        """Logit DUO: the split of D1 moves to link b, the split of D2 is unchanged."""
+        W = _build_two_dest("duo_logit")
+        params, config = world_to_jax(W)
+        toll, d1, d2 = _dest_toll_on_a(W, params, config, 100.0)
+        s0 = simulate_duo(params, config)
+        s1 = simulate_duo(params._replace(toll=toll), config)
+        arr0 = np.asarray(s0.cum_arrival_d[:, :, -1])
+        arr1 = np.asarray(s1.cum_arrival_d[:, :, -1])
+        assert arr1[0, d1] < 0.5 * arr0[0, d1]
+        np.testing.assert_allclose(arr1[:2, d2], arr0[:2, d2], rtol=1e-4)
+
+    def test_grad_finite_nonzero(self):
+        W = _build_two_dest("duo_logit")
+        params, config = world_to_jax(W)
+        toll, _, _ = _dest_toll_on_a(W, params, config, 100.0)
+        g = jax.grad(lambda t: total_travel_time(
+            simulate_duo(params._replace(toll=t), config), config))(toll)
+        assert g.shape == toll.shape
+        assert jnp.all(jnp.isfinite(g))
+        assert float(jnp.linalg.norm(g)) > 1e-6
+
+    def test_link_cost_from_state_uses_destination_toll(self):
+        from unsim.unsim_diff import compute_link_cost_from_state
+        W = _build_two_dest("duo_logit")
+        params, config = world_to_jax(W)
+        toll, _, _ = _dest_toll_on_a(W, params, config, 100.0)
+        p = params._replace(toll=toll)
+        state = simulate_duo(p, config)
+        c1, tt = compute_link_cost_from_state(600.0, state, p, config, W.NODES_NAME_DICT["D1"].id)
+        c2, _ = compute_link_cost_from_state(600.0, state, p, config, W.NODES_NAME_DICT["D2"].id)
+        assert equal_tolerance(float(c1[0] - tt[0]), 100.0, rel_tol=1e-5)
+        assert abs(float(c2[0] - tt[0])) < 1e-5
+
+
 # ================================================================
 # Standalone DUO comparison report (run as: python tests/test_duo.py)
 # ================================================================
@@ -764,7 +1115,7 @@ class TestTollJAX:
 def _build_grid():
     """Build 6x6 grid network with 6 OD pairs."""
     GRID = 6
-    W = World(tmax=21600, print_mode=0, route_choice="duo")
+    W = World(tmax=21600, print_mode=0, route_choice="duo", duo_travel_time="instant")
     for i in range(GRID):
         for j in range(GRID):
             W.addNode(f"n{i}{j}", j*2, -i*2)

@@ -19,7 +19,7 @@ default FD:
 """
 
 def test_1link():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("dest", 1, 1)
@@ -46,7 +46,7 @@ def test_1link():
     assert equal_tolerance(link.v(900, 550), 20)
 
 def test_1link_demand_by_volume():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("dest", 1, 1)
@@ -63,7 +63,7 @@ def test_1link_demand_by_volume():
     assert equal_tolerance(W.analyzer.average_delay, 0)
 
 def test_1link_maxflow():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("dest", 1, 1)
@@ -80,7 +80,7 @@ def test_1link_maxflow():
     assert equal_tolerance(link.v(900, 550), 20)
 
 def test_2link():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -110,7 +110,7 @@ def test_2link():
     assert equal_tolerance(link2.q(900, 550), 0)
 
 def test_2link_maxflow():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -130,7 +130,7 @@ def test_2link_maxflow():
         assert equal_tolerance(link2.v(t, 550), 20)
 
 def test_2link_bottleneck_due_to_free_flow_speed():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -163,7 +163,7 @@ def test_2link_bottleneck_due_to_free_flow_speed():
     assert equal_tolerance(link2.v(300, 550), 10)
 
 def test_2link_bottleneck_due_to_capacity_out():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -192,7 +192,7 @@ def test_2link_bottleneck_due_to_capacity_out():
     assert equal_tolerance(link2.v(300, 550), 20)
 
 def test_2link_bottleneck_due_to_jam_density():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -216,7 +216,7 @@ def test_2link_bottleneck_due_to_jam_density():
     assert equal_tolerance(link1.v(300, 550), 10)
 
 def test_2link_bottleneck_due_to_node_capacity():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1, flow_capacity=0.666)
@@ -240,7 +240,7 @@ def test_2link_bottleneck_due_to_node_capacity():
     assert equal_tolerance(link2.v(300, 550), 20)
 
 def test_2link_leave_at_middle():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, auto_diverge=True)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, auto_diverge=True, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid", 1, 1)
@@ -266,7 +266,7 @@ def test_2link_leave_at_middle():
     assert equal_tolerance(link2.q(900, 550), 0.0)
 
 def test_3link_queuespillback():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("mid1", 1, 1)
@@ -299,7 +299,7 @@ def test_3link_queuespillback():
     assert equal_tolerance(link3.v(660, 850), 20, rel_tol=0.2)
 
 def test_1link_iterative_exec():
-    W = World(name="", deltat=5, tmax=2000, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("dest", 1, 1)
@@ -318,7 +318,7 @@ def test_1link_iterative_exec():
 
 def test_1link_range_query():
     """Test that q/k/v accept [lo, hi] ranges for area averaging."""
-    W = World(name="", deltat=5, tmax=2000, print_mode=0, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=0, save_mode=1, route_choice="fix", duo_travel_time="instant")
 
     W.addNode("orig", 0, 0)
     W.addNode("dest", 1, 1)
