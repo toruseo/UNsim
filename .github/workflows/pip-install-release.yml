@@ -3,7 +3,7 @@ name: Pip install release smoke test
 on:
   release:
     types: [published]
-  workflow_dispatch:  
+  workflow_dispatch:
   schedule:
     - cron: '0 6 * * 1'
 
@@ -19,18 +19,66 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/checkout@v7
-
+      # No checkout: the test must import the installed package, not the repository source.
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install from PyPI
-        run: python -m pip install unsim
+      # A pre-release specifier allows pre-releases for unsim only (--pre would also apply to the dependencies).
+      - name: Install latest unsim from PyPI including pre-releases
+        run: python -m pip install "unsim>=0a0" jax
 
-      - name: Install test runner
-        run: python -m pip install pytest
+      - name: Smoke test (Python vs JAX forward, JAX AD vs finite difference)
+        run: |
+          python - <<'EOF'
+          import numpy as np, jax, unsim
+          from unsim import World
+          from unsim.unsim_diff import world_to_jax, simulate, total_travel_time
+          print("unsim", unsim.__version__, unsim.__file__)
+          print("jax", jax.__version__)
 
-      - name: Smoke test
-        run: python -m pytest -q tests/test_verification_straight_road.py::test_1link
+          def make(u2=9.7, q=0.8):
+              W = World(name="", deltat=5, tmax=2000, print_mode=0)
+              W.addNode("orig", 0, 0)
+              W.addNode("mid", 1, 0)
+              W.addNode("dest", 2, 0)
+              W.addLink("link1", "orig", "mid", length=1000, free_flow_speed=20, jam_density=0.2)
+              # capacity is fixed so that varying u2 matches the JAX parameterization (u and q_star are independent)
+              W.addLink("link2", "mid", "dest", length=1000, free_flow_speed=u2, jam_density=0.2, capacity=0.6)
+              W.adddemand("orig", "dest", 0, 500, q)
+              W.adddemand("orig", "dest", 500, 1500, 0.4)
+              return W
+
+          def run_py(**kw):
+              W = make(**kw)
+              W.exec_simulation()
+              W.analyzer.basic_analysis()
+              return W
+
+          # forward: Python and JAX agree
+          W = run_py()
+          params, config = world_to_jax(make())
+          state = simulate(params, config)
+          ttt_py = W.analyzer.total_travel_time
+          ttt_jax = float(total_travel_time(state, config))
+          print("TTT", ttt_py, ttt_jax)
+          assert np.isclose(ttt_jax, ttt_py, rtol=1e-3)
+          for i, l in enumerate(W.LINKS):
+              assert np.allclose(l.cum_departure, state.cum_departure[i], atol=1e-2)
+              assert np.allclose(l.cum_arrival, state.cum_arrival[i], atol=1e-2)
+
+          # AD: JAX gradient agrees with central finite difference of the Python simulator
+          g = jax.grad(lambda p: total_travel_time(simulate(p, config), config))(params)
+          eps = 1e-3
+          ttt = lambda **kw: run_py(**kw).analyzer.total_travel_time
+          fd_u = (ttt(u2=9.7+eps) - ttt(u2=9.7-eps)) / (2*eps)
+          fd_q = (ttt(q=0.8+eps) - ttt(q=0.8-eps)) / (2*eps)
+          ad_u = float(g.u[1])
+          ad_q = float(g.demand_rate[0][:100].sum())  # demand steps in 0-500 s
+          print("dTTT/du2", ad_u, fd_u)
+          print("dTTT/dq", ad_q, fd_q)
+          assert np.isclose(ad_u, fd_u, rtol=1e-2)
+          assert np.isclose(ad_q, fd_q, rtol=1e-2)
+          print("OK")
+          EOF
