@@ -531,7 +531,8 @@ class LinkView:
         self._name = link_name
 
     def vehicle_count(self, t):
-        """Number of vehicles on the link at time t (veh). Differentiable.
+        """Number of vehicles on the link at time t (veh).
+        Differentiable.
 
         Parameters
         ----------
@@ -544,7 +545,8 @@ class LinkView:
         return jnp.maximum(n_arr - n_dep, 0.0)
 
     def density(self, t):
-        """Average density on the link at time t (veh/m). Differentiable.
+        """Average density on the link at time t (veh/m).
+        Differentiable.
 
         Parameters
         ----------
@@ -574,7 +576,8 @@ class NodeView:
         self._name = node_name
 
     def queue(self, t):
-        """Vertical queue length at an origin node at time t (veh). Differentiable in value.
+        """Vertical queue length at an origin node at time t (veh).
+        Differentiable in value.
 
         The timestep selection uses a floor index and is not differentiable with respect to t.
 
@@ -599,7 +602,8 @@ class PathView:
         self._path = path_ref
 
     def travel_time(self, departure_time):
-        """Travel time of a virtual vehicle along the path (s). Differentiable.
+        """Travel time of a virtual vehicle along the path (s).
+        Differentiable.
 
         Parameters
         ----------
@@ -629,7 +633,8 @@ class ODView:
             "auto" for shortest-path chaining (route choice itself is not differentiated).
             "logsum" for the expected perceived cost under logit route choice.
         temperature : float or None, optional
-            Logit temperature (s) for "soft" and "logsum". None uses the compiled default.
+            Logit temperature (s) for "soft" and "logsum".
+            None uses the compiled default.
         """
         r = self._r
         if method == "soft":
@@ -777,7 +782,8 @@ class Objective:
         return value, Gradients(varset.unflatten(g))
 
     def gradient(self, wrt, jit=False):
-        """Evaluate the gradient only. See ``value_and_gradient``."""
+        """Evaluate the gradient only.
+        See ``value_and_gradient``."""
         return self.value_and_gradient(wrt, jit=jit)[1]
 
     def explain(self, wrt=None):
@@ -786,7 +792,8 @@ class Objective:
         Parameters
         ----------
         wrt : list of ParameterRef or None, optional
-            Variables to describe. None describes only the objective and model.
+            Variables to describe.
+            None describes only the objective and model.
 
         Returns
         -------
@@ -989,13 +996,16 @@ class DifferentiableWorld:
     Parameters
     ----------
     W : World
-        Source world. It is finalized if not already.
+        Source world.
+        It is finalized if not already.
     backend : str, optional
         Only "jax" is supported.
     route_update_interval : float or None, optional
-        DUO route update interval (s). None uses the built-in default (300 s).
+        DUO route update interval (s).
+        None uses the built-in default (300 s).
     toll_interval : float or None, optional
-        Toll discretization interval (s), independent of the route update interval. None couples it to the route update interval (current default behavior).
+        Toll discretization interval (s), independent of the route update interval.
+        None couples it to the route update interval (current default behavior).
     """
 
     def __init__(self, W, backend="jax", route_update_interval=None, toll_interval=None):
@@ -1015,7 +1025,7 @@ class DifferentiableWorld:
         # Destination ordering must match world_to_jax (sorted destination names).
         dests = sorted(set(d for _, d, _, _, _ in self._world.demand_info))
         self._dest_index = {name: i for i, name in enumerate(dests)}
-        if self.route_choice in ("duo", "duo_multipoint", "duo_logit"):
+        if self.route_choice in ("duo", "duo_multipoint", "duo_logit", "duo_rl"):
             self._simulate = core.simulate_duo
         elif self.route_choice == "aon":
             self._simulate = core.simulate_aon
@@ -1212,9 +1222,11 @@ class DifferentiableWorld:
         links : list of Link or str
             Links to toll.
         interval : float or None, optional
-            Expected toll discretization interval (s). Must match the compiled toll interval (set via ``compile(toll_interval=...)``); a mismatch raises an error.
+            Expected toll discretization interval (s).
+            Must match the compiled toll interval (set via ``compile(toll_interval=...)``); a mismatch raises an error.
         initial : float, optional
-            Initial toll value (s). Default 0.
+            Initial toll value (s).
+            Default 0.
         lower : float or None, optional
             Lower bound (s), applied by projection during optimization.
         upper : float or None, optional

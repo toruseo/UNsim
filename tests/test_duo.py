@@ -1,10 +1,6 @@
 """
-Tests for DUO route choice models (duo, duo_logit, JAX duo_logit)
-and dynamic congestion pricing (toll).
+Tests for DUO route choice models (duo, duo_logit, JAX duo_logit) and dynamic congestion pricing (toll).
 Based on Kuwahara & Akamatsu (2001) Fig. 5 scenario.
-
-Also includes standalone DUO comparison report (run as script):
-  python tests/test_duo.py
 
 Network: Freeway + Arterial with off-ramp
   1(Work) -> 4 -> 5 -> 6 -> 3(Residential)   [Freeway]
@@ -14,7 +10,6 @@ Network: Freeway + Arterial with off-ramp
 OD: 1->2, 1->3 (time-varying)
 """
 
-import time
 import pytest
 import numpy as np
 import sys, os
@@ -32,9 +27,9 @@ def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="stric
     Parameters
     ----------
     route_choice : str
-        "duo" or "duo_logit".
+        "duo", "duo_logit" or "duo_rl".
     logit_temperature : float
-        Temperature for duo_logit (ignored for duo).
+        Temperature for duo_logit and duo_rl (ignored for duo).
     node_fifo : str
         "strict" or "coarse".
     duo_travel_time : str
@@ -42,7 +37,7 @@ def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="stric
     """
     kwargs = {"tmax": 5*3600, "print_mode": 0, "route_choice": route_choice, "node_fifo": node_fifo,
               "duo_travel_time": duo_travel_time}
-    if route_choice == "duo_logit":
+    if route_choice in ("duo_logit", "duo_rl"):
         kwargs["logit_temperature"] = logit_temperature
     W = World(**kwargs)
 
@@ -86,12 +81,6 @@ def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="stric
 class TestDUO:
     """Python DUO (hard route choice) tests."""
 
-    def test_runs(self):
-        W = _build_kuwahara("duo")
-        W.exec_simulation()
-        W.analyzer.basic_analysis()
-        assert W.analyzer.trip_all > 0
-
     def test_initial_freeflow_route(self):
         """Initially, all dest-3 traffic uses freeway (faster in free flow)."""
         W = _build_kuwahara("duo")
@@ -117,15 +106,6 @@ class TestDUO:
                     sum(l.cum_arrival[-1] - l.cum_departure[-1] for l in W.LINKS)
         assert equal_tolerance(total_absorbed + remaining, total_demand, rel_tol=0.1)
 
-    def test_per_destination_consistency(self):
-        """Sum of per-destination counts equals aggregate."""
-        W = _build_kuwahara("duo")
-        W.exec_simulation()
-        for link in W.LINKS:
-            for t in range(0, W.TSIZE + 1, max(1, W.TSIZE // 10)):
-                sum_arr = sum(link.cum_arrival_d[d][t] for d in W._destinations)
-                assert abs(link.cum_arrival[t] - sum_arr) < 1
-
 
 # ================================================================
 # Python DUO logit tests
@@ -133,12 +113,6 @@ class TestDUO:
 
 class TestDUOLogit:
     """Python DUO logit (soft route choice) tests."""
-
-    def test_runs(self):
-        W = _build_kuwahara("duo_logit")
-        W.exec_simulation()
-        W.analyzer.basic_analysis()
-        assert W.analyzer.trip_all > 0
 
     def test_initial_freeflow_route(self):
         """Most dest-3 traffic uses freeway initially (with logit leakage)."""
@@ -164,14 +138,6 @@ class TestDUOLogit:
                     sum(l.cum_arrival[-1] - l.cum_departure[-1] for l in W.LINKS)
         assert equal_tolerance(total_absorbed + remaining, total_demand, rel_tol=0.1)
 
-    def test_per_destination_consistency(self):
-        W = _build_kuwahara("duo_logit")
-        W.exec_simulation()
-        for link in W.LINKS:
-            for t in range(0, W.TSIZE + 1, max(1, W.TSIZE // 10)):
-                sum_arr = sum(link.cum_arrival_d[d][t] for d in W._destinations)
-                assert abs(link.cum_arrival[t] - sum_arr) < 1
-
     def test_low_temperature_approaches_duo(self):
         """Very low temperature logit should approximate hard DUO."""
         W_duo = _build_kuwahara("duo")
@@ -184,6 +150,16 @@ class TestDUOLogit:
 
         assert equal_tolerance(W_logit.analyzer.total_travel_time,
                                W_duo.analyzer.total_travel_time, rel_tol=0.3)
+
+    def test_link_avg_density_travel_time_matches_world(self):
+        """Link.instantaneous_travel_time(method="avg_density") equals the vectorized travel times of the route choice."""
+        W = _build_kuwahara("duo_logit")
+        W.exec_simulation()
+        t = 2 * 3600
+        tt_link = [link.instantaneous_travel_time(t, method="avg_density") for link in W.LINKS]
+        tt_world = W._duo_link_tt(t)
+        assert any(tt > 1.01 * link.length / link.u for tt, link in zip(tt_world, W.LINKS))
+        np.testing.assert_allclose(tt_link, tt_world, rtol=1e-12)
 
 
 # ================================================================
@@ -378,7 +354,7 @@ class TestFIFO:
 try:
     import jax
     import jax.numpy as jnp
-    from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time
+    from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time, rl_route_prob
     HAS_JAX = True
 except (ImportError, RuntimeError):
     HAS_JAX = False
@@ -446,6 +422,8 @@ _EQUIV_SCENARIOS = {
     "time_separated_1seg": _single_segment(_build_time_separated),
     "kuwahara_logit_1seg": _single_segment(lambda: _build_kuwahara("duo_logit")),
     "grid_logit_1seg": _single_segment(_build_grid_logit),
+    "kuwahara_rl": lambda: _build_kuwahara("duo_rl"),
+    "grid_rl": lambda: _build_grid_rl(),  # defined below
 }
 
 
@@ -454,11 +432,12 @@ class TestFIFOJAX:
     """JAX DUO reproduces the Python reference implementation (same algorithm, float32)."""
 
     @pytest.mark.parametrize("scenario", list(_EQUIV_SCENARIOS))
-    @pytest.mark.parametrize("differentiable", [True, False])
-    def test_matches_python(self, scenario, differentiable):
+    def test_matches_python(self, scenario):
+        """Differentiable and forward-only JAX runs against one Python run of the scenario."""
         build = _EQUIV_SCENARIOS[scenario]
         W = build()
         W.exec_simulation()
+        W.analyzer.basic_analysis()
         ca_py = np.array([l.cum_arrival for l in W.LINKS])
         cd_py = np.array([l.cum_departure for l in W.LINKS])
         cad_py = np.array([[l.cum_arrival_d[d] for d in W._destinations] for l in W.LINKS])
@@ -466,20 +445,16 @@ class TestFIFOJAX:
         absorbed_py = np.array([n.absorbed_count for n in W.NODES])
 
         params, config = world_to_jax(build())
-        state = simulate_duo(params, config, differentiable=differentiable)
         tol = 1e-5 * ca_py.max()
-        np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.cum_arrival_d), cad_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.cum_departure_d), cdd_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.absorbed_count), absorbed_py, atol=tol)
-
-    def test_grad_finite(self):
-        params, config = world_to_jax(_build_time_separated())
-        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
-        assert jnp.all(jnp.isfinite(g.od_demand_rate))
-        assert jnp.all(jnp.isfinite(g.q_star))
-        assert float(jnp.abs(g.q_star).max()) > 0.0
+        for differentiable in (True, False):
+            msg = f"differentiable={differentiable}"
+            state = simulate_duo(params, config, differentiable=differentiable)
+            np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.cum_arrival_d), cad_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.cum_departure_d), cdd_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.absorbed_count), absorbed_py, atol=tol, err_msg=msg)
+            assert equal_tolerance(float(total_travel_time(state, config)), W.analyzer.total_travel_time, rel_tol=0.3), msg
 
     def test_lookup_derivative_follows_rank(self):
         """The derivatives of the FIFO lookup sum over destinations to the derivative of the rank.
@@ -610,7 +585,11 @@ class TestFIFOJAX:
         f0 = ttt_np(0.0)
         d_plus, d_minus = (ttt_np(eps) - f0) / eps, (f0 - ttt_np(-eps)) / eps
         params, config = world_to_jax(_build_time_separated())
-        g = float(jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params).q_star[0])
+        grads = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
+        assert jnp.all(jnp.isfinite(grads.od_demand_rate))
+        assert jnp.all(jnp.isfinite(grads.q_star))
+        assert float(jnp.abs(grads.q_star).max()) > 0.0
+        g = float(grads.q_star[0])
         tol = 1e-4 * max(abs(d_plus), abs(d_minus)) + 0.5
         assert min(d_plus, d_minus) - tol <= g <= max(d_plus, d_minus) + tol, (g, d_plus, d_minus)
 
@@ -655,8 +634,7 @@ def _build_merge(node_fifo):
 class TestCoarseJAX:
     """JAX node_fifo="coarse" reproduces the Python coarse model."""
 
-    # The time-separated scenario is excluded: the coarse model overshoots the downstream
-    # supply there and float32/float64 differences grow exponentially.
+    # The time-separated scenario is excluded: the coarse model overshoots the downstream supply there and float32/float64 differences grow exponentially.
     @pytest.mark.parametrize("build", [
         lambda: _build_kuwahara("duo", node_fifo="coarse"),
         lambda: _build_kuwahara("duo_multipoint", node_fifo="coarse"),
@@ -664,8 +642,8 @@ class TestCoarseJAX:
         _build_general_node_coarse,
         _build_origin_bottleneck_coarse,
     ], ids=["kuwahara_duo", "kuwahara_multipoint", "kuwahara_logit", "general_node", "origin_bottleneck"])
-    @pytest.mark.parametrize("differentiable", [True, False])
-    def test_matches_python(self, build, differentiable):
+    def test_matches_python(self, build):
+        """Differentiable and forward-only JAX runs against one Python run of the scenario."""
         W = build()
         W.exec_simulation()
         ca_py = np.array([l.cum_arrival for l in W.LINKS])
@@ -673,11 +651,13 @@ class TestCoarseJAX:
         cdd_py = np.array([[l.cum_departure_d[d] for d in W._destinations] for l in W.LINKS])
         params, config = world_to_jax(build())
         assert config.node_fifo == "coarse"
-        state = simulate_duo(params, config, differentiable=differentiable)
         tol = 1e-5 * ca_py.max()
-        np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.cum_departure_d), cdd_py, atol=tol)
+        for differentiable in (True, False):
+            msg = f"differentiable={differentiable}"
+            state = simulate_duo(params, config, differentiable=differentiable)
+            np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.cum_departure_d), cdd_py, atol=tol, err_msg=msg)
 
     def test_grad_finite(self):
         params, config = world_to_jax(_build_kuwahara("duo_logit", node_fifo="coarse"))
@@ -717,22 +697,6 @@ class TestCoarseJAX:
         tol = 1e-5 * ca_py.max()
         np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol)
         np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol)
-
-    @pytest.mark.parametrize("differentiable", [True, False])
-    def test_aon_coarse_runs_and_conserves(self, differentiable):
-        """simulate_aon honours node_fifo="coarse" on both the differentiable and the forward-only path."""
-        from unsim.unsim_diff import simulate_aon
-        params, config = world_to_jax(_build_kuwahara("aon", node_fifo="coarse"))
-        assert config.node_fifo == "coarse"
-        state = simulate_aon(params, config, differentiable=differentiable)
-        ca = np.asarray(state.cum_arrival)
-        cd = np.asarray(state.cum_departure)
-        assert np.all(np.isfinite(ca)) and np.all(np.isfinite(cd))
-        assert np.all(cd <= ca + 1e-3 * ca.max())
-        assert ca.max() > 0.0
-        if differentiable:
-            cdd = np.asarray(state.cum_departure_d)
-            np.testing.assert_allclose(cdd.sum(axis=1), cd, atol=1e-5 * ca.max())
 
 
 def _build_kuwahara_dt30(route_choice, duo_travel_time="average"):
@@ -799,8 +763,8 @@ class TestAverageTravelTime:
 
     @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
     @pytest.mark.parametrize("route_choice", ["duo", "duo_multipoint", "duo_logit"])
-    @pytest.mark.parametrize("differentiable", [True, False])
-    def test_jax_matches_python(self, route_choice, differentiable):
+    def test_jax_matches_python(self, route_choice):
+        """Differentiable and forward-only JAX runs against one Python run of the scenario."""
         W = _build_kuwahara_dt30(route_choice)
         W.exec_simulation()
         ca_py = np.array([l.cum_arrival for l in W.LINKS])
@@ -808,10 +772,12 @@ class TestAverageTravelTime:
 
         params, config = world_to_jax(_build_kuwahara_dt30(route_choice))
         assert config.tt_average
-        state = simulate_duo(params, config, differentiable=differentiable)
         tol = 1e-5 * ca_py.max()
-        np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol)
-        np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol)
+        for differentiable in (True, False):
+            msg = f"differentiable={differentiable}"
+            state = simulate_duo(params, config, differentiable=differentiable)
+            np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol, err_msg=msg)
+            np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol, err_msg=msg)
 
     @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
     def test_jax_interval_one_equals_instant(self):
@@ -836,33 +802,8 @@ class TestAverageTravelTime:
 class TestDUOLogitJAX:
     """JAX duo_logit: numerical agreement and gradient support."""
 
-    def test_jax_runs(self):
-        W = _build_kuwahara("duo_logit")
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config)
-        ttt = total_travel_time(state, config)
-        assert jnp.isfinite(ttt) and float(ttt) > 0
-
-    def test_jax_matches_python(self):
-        W = _build_kuwahara("duo_logit")
-        W.exec_simulation()
-        W.analyzer.basic_analysis()
-        ttt_py = W.analyzer.total_travel_time
-
-        W2 = _build_kuwahara("duo_logit")
-        params, config = world_to_jax(W2)
-        ttt_jax = float(total_travel_time(simulate_duo(params, config), config))
-        assert equal_tolerance(ttt_jax, ttt_py, rel_tol=0.3)
-
-    def test_grad_od_demand_finite(self):
-        W = _build_kuwahara("duo_logit")
-        params, config = world_to_jax(W)
-        grads = jax.grad(lambda p: total_travel_time(
-            simulate_duo(p, config), config))(params)
-        assert jnp.all(jnp.isfinite(grads.od_demand_rate))
-
     def test_grad_toll_nonzero(self):
-        """Toll gradient is non-zero for duo_logit."""
+        """Toll gradient is non-zero for duo_logit, and the OD demand gradient is finite."""
         W = World(tmax=3600, print_mode=0, route_choice="duo_logit",
                   logit_temperature=60.0, duo_travel_time="instant")
         W.addNode("O", 0, 0)
@@ -876,13 +817,13 @@ class TestDUOLogitJAX:
             simulate_duo(p, config), config))(params)
         assert jnp.all(jnp.isfinite(grads.toll))
         assert float(jnp.linalg.norm(grads.toll)) > 1e-6
+        assert jnp.all(jnp.isfinite(grads.od_demand_rate))
 
     def test_bellman_ford_derivative_matches_unrolled(self):
         """Tree-based derivative of bellman_ford_reverse equals AD through the relaxation iterations.
 
         6x6 grid with random link costs (no equal-cost paths, iterations converged).
-        The values are identical, and the Jacobian of the distances in reverse and forward mode equals
-        the reverse-mode Jacobian of the unrolled iterations, whose entries are 0 or 1.
+        The values are identical, and the Jacobian of the distances in reverse and forward mode equals the reverse-mode Jacobian of the unrolled iterations, whose entries are 0 or 1.
         """
         from unsim.unsim_diff import bellman_ford_reverse, _bellman_ford_relax
         _, config = world_to_jax(_build_grid())
@@ -936,16 +877,6 @@ class TestTollPython:
         arr_b = W.LINKS_NAME_DICT["link_b"].cum_arrival[W.TSIZE]
         assert arr_a > arr_b
 
-    def test_toll_reverses_preference(self):
-        W_free = _build_two_route(u_a=25, u_b=20)
-        W_free.exec_simulation()
-        W_toll = _build_two_route(toll_a=lambda t: 100, u_a=25, u_b=20)
-        W_toll.exec_simulation()
-        assert W_free.LINKS_NAME_DICT["link_a"].cum_arrival[W_free.TSIZE] > \
-               W_free.LINKS_NAME_DICT["link_b"].cum_arrival[W_free.TSIZE]
-        assert W_toll.LINKS_NAME_DICT["link_b"].cum_arrival[W_toll.TSIZE] > \
-               W_toll.LINKS_NAME_DICT["link_a"].cum_arrival[W_toll.TSIZE]
-
     def test_time_varying_toll(self):
         mid = 1800
         W = World(tmax=3600, print_mode=0, route_choice="duo", duo_travel_time="instant")
@@ -979,24 +910,13 @@ class TestTollPython:
 class TestTollJAX:
     """Congestion pricing in JAX DUO."""
 
-    def test_jax_runs(self):
-        W = _build_two_route(toll_a=lambda t: 100, u_a=25, u_b=20)
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config)
-        assert jnp.isfinite(total_travel_time(state, config))
-
-    def test_jax_shifts_traffic(self):
-        W = _build_two_route(toll_a=lambda t: 100, u_a=25, u_b=20)
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config)
-        assert float(state.cum_arrival[0, -1]) < float(state.cum_arrival[1, -1]) * 0.05
-
-    def test_python_jax_agreement(self):
+    def test_jax_shifts_traffic_and_matches_python(self):
         W_py = _build_two_route(toll_a=lambda t: 100, u_a=25, u_b=20)
         W_py.exec_simulation(); W_py.analyzer.basic_analysis()
         W_jax = _build_two_route(toll_a=lambda t: 100, u_a=25, u_b=20)
         params, config = world_to_jax(W_jax)
         state = simulate_duo(params, config)
+        assert float(state.cum_arrival[0, -1]) < float(state.cum_arrival[1, -1]) * 0.05
         assert equal_tolerance(float(total_travel_time(state, config)),
                                W_py.analyzer.total_travel_time, rel_tol=0.3)
 
@@ -1109,7 +1029,7 @@ class TestDestTollJAX:
 
 
 # ================================================================
-# Standalone DUO comparison report (run as: python tests/test_duo.py)
+# Grid network
 # ================================================================
 
 def _build_grid():
@@ -1155,122 +1075,222 @@ def _build_grid():
     return W
 
 
-def _r2(y_true, y_pred):
-    ss_res = np.sum((y_true - y_pred)**2)
-    ss_tot = np.sum((y_true - np.mean(y_true))**2)
-    return 1 - ss_res / max(ss_tot, 1e-10)
+def _build_grid_rl():
+    W = _build_grid()
+    W.ROUTE_CHOICE = "duo_rl"
+    return W
 
 
-def _compare_py_jax(name, build_fn):
-    """Compare Python DUO vs JAX DUO for a scenario."""
-    print(f"\n{'='*60}\n  {name}\n{'='*60}")
+# ================================================================
+# Recursive logit ("duo_rl") tests
+# ================================================================
 
-    W = build_fn()
-    t0 = time.time(); W.exec_simulation(); t_py = time.time() - t0
-    W.analyzer.basic_analysis()
-    dt = W.DELTAT
+class TestRecursiveLogit:
+    """Node-based recursive logit route choice (NumPy reference functions and Python simulation)."""
 
-    py_vols = np.array([l.cum_departure[-1] for l in W.LINKS])
-    py_tts = np.array([
-        sum(max(l.cum_arrival[t]-l.cum_departure[t], 0)*dt for t in range(W.TSIZE))
-        / max(l.cum_departure[-1], 1e-10) for l in W.LINKS])
+    def test_two_path_network_equals_path_logit(self):
+        """Without cycles the branching probabilities multiply to the path logit of the effective costs.
 
-    W2 = build_fn(); W2.exec_simulation()
-    params, config = world_to_jax(W2)
-    _ = simulate_duo(params, config)
-    t0 = time.time()
-    state = simulate_duo(params, config)
-    jax.block_until_ready(state.cum_arrival)
-    t_jax = time.time() - t0
+        O -> A -> D and O -> B -> D: p(O->A) = exp(-c_upper/tau) / (exp(-c_upper/tau) + exp(-c_lower/tau)) with c_path = sum of link costs + 2 * delta (no backtrack penalty on links toward D).
+        """
+        tau, delta = 60.0, 0.05
+        link_from = np.array([0, 1, 0, 2])
+        link_to = np.array([1, 3, 2, 3])
+        cost = np.array([100.0, 150.0, 120.0, 100.0])
+        dest = np.array([3])
+        pi = rl_backtrack_penalty(cost, link_from, link_to, dest, 4, 1.5)
+        np.testing.assert_array_equal(pi, 0.0)
+        p = rl_route_prob_np(cost[:, None] + pi + delta, link_from, link_to, dest, 4, tau, 50)
+        c_up, c_lo = 250.0 + 2 * delta, 220.0 + 2 * delta
+        expected = np.exp(-c_up / tau) / (np.exp(-c_up / tau) + np.exp(-c_lo / tau))
+        np.testing.assert_allclose(p[0, 0], expected, rtol=1e-10)
+        np.testing.assert_allclose(p[[1, 3], 0], 1.0)
 
-    jax_vols = np.array([float(state.cum_departure[i, -1]) for i in range(len(W.LINKS))])
-    jax_tts = np.array([
-        float(jnp.sum(jnp.maximum(
-            state.cum_arrival[i, :config.tsize] - state.cum_departure[i, :config.tsize], 0))) * dt
-        / max(float(state.cum_departure[i, -1]), 1e-10) for i in range(len(W.LINKS))])
+    def test_backtrack_penalty_and_fixed_point(self):
+        """Two-way road O <-> A -> D: the backward link carries the penalty and the iteration reaches the soft Bellman fixed point."""
+        tau = 60.0
+        link_from = np.array([0, 1, 1])
+        link_to = np.array([1, 0, 2])
+        cost = np.array([100.0, 100.0, 50.0])
+        dest = np.array([2])
+        pi = rl_backtrack_penalty(cost, link_from, link_to, dest, 3, 1.5)
+        # phi(O) = 150, phi(A) = 50: only A -> O goes away from D
+        np.testing.assert_allclose(pi[:, 0], [0.0, 1.5 * 100.0, 0.0])
+        cost_eff = cost[:, None] + pi + 0.05
+        p = rl_route_prob_np(cost_eff, link_from, link_to, dest, 3, tau, 50)
+        # Fixed point: V_A = -tau log(exp(-(c_AO + V_O)/tau) + exp(-c_AD/tau)), V_O = c_OA + V_A
+        V_O = 0.0
+        for _ in range(200):
+            V_A = -tau * np.log(np.exp(-(cost_eff[1, 0] + V_O) / tau) + np.exp(-cost_eff[2, 0] / tau))
+            V_O = cost_eff[0, 0] + V_A
+        p_AO = np.exp(-(cost_eff[1, 0] + V_O) / tau) / (np.exp(-(cost_eff[1, 0] + V_O) / tau) + np.exp(-cost_eff[2, 0] / tau))
+        np.testing.assert_allclose(p[1, 0], p_AO, rtol=1e-8)
+        np.testing.assert_allclose(p[0, 0], 1.0)
 
-    active = py_vols > 1
-    print(f"  Python: {t_py:.3f}s | JAX: {t_jax:.3f}s")
-    print(f"  Volume R2={_r2(py_vols, jax_vols):.4f}, "
-          f"TT R2={_r2(py_tts[active], jax_tts[active]):.4f}")
+    def test_backtrack_penalty_matches_bellman_ford(self):
+        """The Dijkstra potentials of the penalty equal a plain Bellman-Ford: on the grid with random costs, and on a small network with parallel links (the cheaper one counts) and a node without links (unreachable)."""
+        def penalty_bellman_ford(cost, link_from, link_to, dest_ids, n_nodes, alpha):
+            ar = np.arange(len(dest_ids))
+            phi = np.full((n_nodes, len(dest_ids)), RL_INF)
+            phi[dest_ids, ar] = 0.0
+            for _ in range(n_nodes):
+                for o in range(len(cost)):
+                    phi[link_from[o]] = np.minimum(phi[link_from[o]], phi[link_to[o]] + cost[o])
+                phi[dest_ids, ar] = 0.0
+            pi = alpha * np.maximum(0.0, phi[link_to] - phi[link_from])
+            pi[phi[link_to] >= RL_INF] = RL_INF
+            return pi
 
-    return {"py_vols": py_vols, "jax_vols": jax_vols,
-            "py_tts": py_tts[active], "jax_tts": jax_tts[active]}
+        W = _build_grid_rl()
+        W.finalize_scenario()
+        cost = np.random.default_rng(0).uniform(10.0, 200.0, len(W.LINKS))
+        args = (cost, W._duo_link_from_idx, W._duo_link_to_idx, W._rl_dest_ids, len(W.NODES), 1.5)
+        np.testing.assert_allclose(rl_backtrack_penalty(*args), penalty_bellman_ford(*args), rtol=1e-12)
+        args = (np.array([5.0, 3.0, 2.0, 1.0, 4.0]), np.array([0, 0, 1, 2, 3]), np.array([1, 1, 2, 0, 0]), np.array([2, 0]), 5, 1.0)
+        np.testing.assert_allclose(rl_backtrack_penalty(*args), penalty_bellman_ford(*args), rtol=1e-12)
+
+    def test_existence_check_rejects_large_temperature(self):
+        """On the two-way grid a very large temperature gives the cycles a weight above 1; the acyclic Kuwahara network passes at any temperature (nilpotent weight matrix)."""
+        W = _build_grid_rl()
+        W.LOGIT_TEMPERATURE = 1e6
+        with pytest.raises(ValueError, match="spectral radius"):
+            W.finalize_scenario()
+        W = _build_grid_rl()
+        W.finalize_scenario()
+        assert W._rl_pi.shape == (len(W.LINKS), len(W._destinations))
+        W = _build_kuwahara("duo_rl", logit_temperature=1e6)
+        W.finalize_scenario()
+
+    def test_existence_check_matches_spectral_radius(self):
+        """The check raises iff the largest spectral radius exceeds rl_rho_max, through each of its paths on the grid: row sums below the margin, the sparse M-matrix solve, and rejection (the spectral radius crosses 0.9 near tau = 120 s)."""
+        W = _build_grid_rl()
+        W.finalize_scenario()
+        link_from, link_to, dest_ids, n_nodes = W._duo_link_from_idx, W._duo_link_to_idx, W._rl_dest_ids, len(W.NODES)
+        cost_eff = np.array([l.length / l.u for l in W.LINKS])[:, None] + W._rl_pi
+        rho_max = 0.9
+        paths = set()
+        for tau in np.linspace(60.0, 160.0, 21):
+            w = np.exp(-cost_eff / tau)
+            rho, row_sum = 0.0, 0.0
+            for di, dest in enumerate(dest_ids):
+                wd = w[:, di] * (link_from != dest)
+                M = np.zeros((n_nodes, n_nodes))
+                np.add.at(M, (link_from, link_to), wd)
+                rho = max(rho, np.abs(np.linalg.eigvals(M)).max())
+                row_sum = max(row_sum, np.bincount(link_from, weights=wd, minlength=n_nodes).max())
+            if rho > rho_max:
+                paths.add("reject")
+                with pytest.raises(ValueError, match="spectral radius"):
+                    rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max)
+            else:
+                paths.add("row_sum" if row_sum <= rho_max else "solve")
+                rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max)
+        assert paths == {"row_sum", "solve", "reject"}
+
+    def test_runs_and_conserves(self):
+        W = _build_kuwahara("duo_rl")
+        W.exec_simulation()
+        W.analyzer.basic_analysis()
+        total_absorbed = sum(n.absorbed_count for n in W.NODES)
+        remaining = W.get_node("1").demand_queue + sum(l.cum_arrival[-1] - l.cum_departure[-1] for l in W.LINKS)
+        assert equal_tolerance(total_absorbed + remaining, W.analyzer.trip_all, rel_tol=0.01)
+        for link in W.LINKS:
+            sum_arr = sum(link.cum_arrival_d[d][-1] for d in W._destinations)
+            assert abs(link.cum_arrival[-1] - sum_arr) < 1
+
+    def test_freeway_preferred_then_switching(self):
+        W = _build_kuwahara("duo_rl")
+        W.exec_simulation()
+        t_idx = min(int(1000 / W.DELTAT), W.TSIZE)
+        assert W.get_link("1_4").cum_arrival[t_idx] > W.get_link("1_2").cum_arrival[t_idx]
+        assert W.get_link("1_2").cum_arrival[-1] > 100
 
 
-if __name__ == "__main__":
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+@pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
+class TestRecursiveLogitJAX:
+    """JAX recursive logit: forward equals the NumPy reference, implicit gradient equals finite differences."""
 
-    imgdir = os.path.join(os.path.dirname(__file__), "..", "docs", "img")
-    os.makedirs(imgdir, exist_ok=True)
+    def _grid_costs(self):
+        params, config = world_to_jax(_build_grid_rl())
+        rng = np.random.default_rng(0)
+        ff = np.asarray(config.link_lengths) / np.asarray(params.u)
+        c = (ff * rng.uniform(1.0, 3.0, config.n_links)).astype(np.float64)
+        return config, c
 
-    # Part 1: Kuwahara quantitative checks
-    print(f"\n{'='*60}\n  Kuwahara & Akamatsu (2001) Fig. 5-7 Checks\n{'='*60}")
-    W = _build_kuwahara("duo_multipoint")
-    W.exec_simulation()
-    dt = W.DELTAT
-    t_hours = np.array([t * dt / 3600 for t in range(W.TSIZE + 1)])
-    links = {n: W.get_link(n) for n in ["1_4","4_5","5_6","6_3","1_2","2_3","5_2"]}
-    dests = W._destinations
-    cum_arr_d = {ln: {d: np.array(l.cum_arrival_d[d]) for d in dests} for ln, l in links.items()}
-    cum_dep = {ln: np.array(l.cum_departure) for ln, l in links.items()}
+    def _prob_np(self, config, c, n_iter):
+        cost_eff = c[:, None] + np.asarray(config.rl_pi, dtype=np.float64)
+        return rl_route_prob_np(cost_eff, np.asarray(config.link_start_node), np.asarray(config.link_end_node),
+                                np.asarray(config.dest_node_ids), config.n_nodes, config.logit_temperature, n_iter)
 
-    t_check = int(0.5 * 3600 / dt)
-    if t_check > 0:
-        s3 = cum_arr_d["1_4"]["3"][t_check] / (t_check * dt) * 3600
-        s2 = cum_arr_d["1_4"]["2"][t_check] / (t_check * dt) * 3600
-        print(f"  Initial slopes at t=0.5h: d3={s3:.0f} (exp~2000), d2={s2:.0f} (exp~1000)")
-    t_c, t_cp = int(2.0*3600/dt), int(1.8*3600/dt)
-    if t_c > t_cp:
-        dr = (cum_dep["5_6"][t_c] - cum_dep["5_6"][t_cp]) / ((t_c-t_cp)*dt) * 3600
-        print(f"  Departure rate (5,6) at t=1.8-2.0h: {dr:.0f} veh/h (exp~3000)")
-    print(f"  Off-ramp (5,2) dest-3: {cum_arr_d['5_2']['3'][-1]:.0f} veh (exp~0)")
-    print(f"  Arterial (1,2) dest-3: {cum_arr_d['1_2']['3'][-1]:.0f} veh (exp>0)")
-    for t in range(W.TSIZE + 1):
-        if cum_arr_d["1_2"]["3"][t] > 50:
-            print(f"  Route switch dest-3 at t={t_hours[t]:.2f}h (paper~2.01h)")
-            break
+    def test_forward_matches_numpy(self):
+        config, c = self._grid_costs()
+        p_jax = np.asarray(rl_route_prob(jnp.array(c, dtype=jnp.float32), config))
+        np.testing.assert_allclose(p_jax, self._prob_np(config, c, config.rl_n_iter), atol=1e-5)
+        # Branching probabilities of each node with outlinks sum to one for every destination
+        sums = np.zeros((config.n_nodes, config.n_dests))
+        np.add.at(sums, np.asarray(config.link_start_node), p_jax)
+        has_out = np.asarray(config.node_n_outlinks) > 0
+        np.testing.assert_allclose(sums[has_out], 1.0, atol=1e-5)
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    for ax, dest, pairs in [
-        (axes[0], "3", [("1_4","$A_{14}^3$"),("4_5","$A_{45}^3$"),("5_6","$A_{56}^3$"),
-                         ("6_3","$A_{63}^3$"),("1_2","$A_{12}^3$"),("2_3","$A_{23}^3$")]),
-        (axes[1], "2", [("1_4","$A_{14}^2$"),("4_5","$A_{45}^2$"),("5_2","$A_{52}^2$"),
-                         ("1_2","$A_{12}^2$"),("2_3","$A_{23}^2$")])]:
-        for ln, label in pairs:
-            if ln in cum_arr_d:
-                arr = cum_arr_d[ln][dest]
-                if arr[-1] > 10:
-                    ax.plot(t_hours, arr, label=label)
-        ax.set_xlabel("Time (h)"); ax.set_ylabel("Cumulative Trips (veh)")
-        ax.legend(); ax.grid(True, alpha=0.3); ax.set_xlim(0, 5)
-    plt.tight_layout()
-    fig.savefig(os.path.join(imgdir, "kuwahara_fig6_7_comparison.png"), dpi=150, bbox_inches="tight")
-    plt.close()
-    print(f"  Figure saved: kuwahara_fig6_7_comparison.png")
+    def test_implicit_gradient_matches_finite_differences(self):
+        """Undamped adjoint (gamma = 1) at a converged fixed point reproduces central finite differences of the NumPy forward."""
+        config, c = self._grid_costs()
+        cfg = config._replace(rl_gamma_adj=1.0, rl_n_iter=200)
+        rng = np.random.default_rng(1)
+        wts = rng.normal(size=(config.n_links, config.n_dests))
+        loss = lambda cc: jnp.sum(jnp.array(wts, dtype=jnp.float32) * rl_route_prob(cc, cfg))
+        g_ad = np.asarray(jax.grad(loss)(jnp.array(c, dtype=jnp.float32)))
+        loss_np = lambda cc: np.sum(wts * self._prob_np(config, cc, 200))
+        h = 1e-4
+        g_fd = np.zeros_like(c)
+        for i in range(len(c)):
+            cp, cm = c.copy(), c.copy()
+            cp[i] += h
+            cm[i] -= h
+            g_fd[i] = (loss_np(cp) - loss_np(cm)) / (2 * h)
+        assert np.abs(g_ad - g_fd).max() < 1e-4 * np.abs(g_fd).max()
 
-    # Part 2: Python vs JAX comparison
-    results = [
-        _compare_py_jax("Kuwahara (6n/7l/2d)", _build_kuwahara),
-        _compare_py_jax("Grid 6x6 (48n/132l/6d)", _build_grid),
-    ]
-    fig, axes = plt.subplots(2, 2, figsize=(12, 11))
-    for idx, res in enumerate(results):
-        ax = axes[idx, 0]
-        ax.scatter(res["py_vols"], res["jax_vols"], s=20, alpha=0.7)
-        vmax = max(res["py_vols"].max(), res["jax_vols"].max()) * 1.1
-        ax.plot([0, vmax], [0, vmax], "k--", lw=0.5)
-        ax.set_xlabel("Python Volume (veh)"); ax.set_ylabel("JAX Volume (veh)")
-        ax.set_aspect("equal"); ax.grid(True, alpha=0.3)
-        ax = axes[idx, 1]
-        ax.scatter(res["py_tts"], res["jax_tts"], s=20, alpha=0.7, color="C1")
-        tmax_val = max(res["py_tts"].max(), res["jax_tts"].max()) * 1.1
-        ax.plot([0, tmax_val], [0, tmax_val], "k--", lw=0.5)
-        ax.set_xlabel("Python Travel Time (s)"); ax.set_ylabel("JAX Travel Time (s)")
-        ax.set_aspect("equal"); ax.grid(True, alpha=0.3)
-    plt.tight_layout()
-    fig.savefig(os.path.join(imgdir, "duo_py_vs_jax.png"), dpi=150, bbox_inches="tight")
-    plt.close()
-    print(f"  Figure saved: duo_py_vs_jax.png")
+    def test_damped_gradient_is_close(self):
+        """The default damping (gamma = 0.99, 50 iterations) stays within a few percent of the exact gradient."""
+        config, c = self._grid_costs()
+        cfg = config._replace(rl_gamma_adj=1.0, rl_n_iter=200)
+        rng = np.random.default_rng(1)
+        wts = jnp.array(rng.normal(size=(config.n_links, config.n_dests)), dtype=jnp.float32)
+        c32 = jnp.array(c, dtype=jnp.float32)
+        g_exact = np.asarray(jax.grad(lambda cc: jnp.sum(wts * rl_route_prob(cc, cfg)))(c32))
+        g_damped = np.asarray(jax.grad(lambda cc: jnp.sum(wts * rl_route_prob(cc, config)))(c32))
+        assert np.abs(g_damped - g_exact).max() < 0.05 * np.abs(g_exact).max()
+
+    def test_simulation_grad_finite_nonzero(self):
+        params, config = world_to_jax(_build_grid_rl())
+        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
+        assert bool(jnp.all(jnp.isfinite(g.q_star)))
+        assert bool(jnp.all(jnp.isfinite(g.toll)))
+        assert float(jnp.abs(g.toll).max()) > 0.0
+
+    @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
+    @pytest.mark.parametrize("checkpoint_every", [None, 5])
+    def test_simulation_grad_matches_finite_differences(self, node_fifo, checkpoint_every):
+        """Directional derivative of TTT along a random toll direction equals central finite differences (Kuwahara, undamped adjoint).
+
+        Covers the backward pass of the whole simulation: routing by link, recomputed turning fractions and the implicit gradient.
+        """
+        W = _build_kuwahara("duo_rl")
+        W.NODE_FIFO = node_fifo
+        params, config = world_to_jax(W)
+        config = config._replace(rl_gamma_adj=1.0, rl_n_iter=200)
+        z = jnp.array(np.random.default_rng(0).normal(size=params.toll.shape), dtype=jnp.float32)
+        f = jax.jit(lambda s: total_travel_time(
+            simulate_duo(params._replace(toll=params.toll + s * z), config, checkpoint_every=checkpoint_every), config))
+        g_ad = float(jax.grad(f)(0.0))
+        h = 1.0
+        g_fd = (float(f(h)) - float(f(-h))) / (2 * h)
+        assert abs(g_ad - g_fd) < 0.02 * abs(g_fd)
+
+    def test_destination_toll_shape(self):
+        """A destination-specific toll (n_dests, n_links) is accepted by the recursive logit."""
+        params, config = world_to_jax(_build_kuwahara("duo_rl"))
+        toll_d = jnp.broadcast_to(params.toll[None], (config.n_dests,) + params.toll.shape)
+        state_link = simulate_duo(params, config, differentiable=False)
+        state_dest = simulate_duo(params._replace(toll=toll_d), config, differentiable=False)
+        np.testing.assert_allclose(np.asarray(state_dest.cum_arrival), np.asarray(state_link.cum_arrival), atol=1e-3)

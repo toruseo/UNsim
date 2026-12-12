@@ -1,12 +1,10 @@
 """
 Tests for gradient checkpointing (checkpoint_every option) in unsim_diff.
 
-Verifies that simulate / simulate_duo / simulate_aon with
-checkpoint_every produce the same states and gradients as the default
-(non-checkpointed) path, including segment lengths that do not divide
-tsize evenly.
+Verifies that simulate / simulate_duo with checkpoint_every produce the same states and gradients as the default (non-checkpointed) path, including segment lengths that do not divide tsize evenly.
 
-Requires JAX to be installed. Skipped if JAX is unavailable.
+Requires JAX to be installed.
+Skipped if JAX is unavailable.
 """
 
 import pytest
@@ -22,7 +20,7 @@ except (ImportError, RuntimeError):
 
 from unsim import World
 from unsim.unsim_diff import (
-    world_to_jax, simulate, simulate_duo, simulate_aon, total_travel_time,
+    world_to_jax, simulate, simulate_duo, total_travel_time,
 )
 
 
@@ -53,21 +51,28 @@ def make_duo_world():
     return W
 
 
-# checkpoint_every values: divisor of tsize=400, non-divisor (remainder),
-# 1 (per-step), equal to tsize, and larger than tsize (clamped)
+# checkpoint_every values: divisor of tsize=400, non-divisor (remainder), 1 (per-step), equal to tsize, and larger than tsize (clamped)
 CE_VALUES = [1, 7, 100, 400, 1000]
+# simulate_duo (route update interval = 60 steps, 6 full intervals): segments inside an interval (7), one interval per segment (100) and all intervals in one segment (400).
+# 1000 is clamped to the case of 400, and 1 takes the branch of 7.
+CE_VALUES_DUO = [7, 100, 400]
 
 
 class TestSimulateCheckpoint:
     """simulate() with checkpoint_every matches the default path."""
 
-    def setup_method(self):
-        W = make_ltm_world()
-        self.params, self.config = world_to_jax(W)
-        self.state_ref = simulate(self.params, self.config)
-        self.grad_ref = jax.grad(
-            lambda p: total_travel_time(simulate(p, self.config), self.config)
-        )(self.params)
+    @pytest.fixture(autouse=True, scope="class")
+    def setup(self, request):
+        """Build the scenario and the reference state once for the class."""
+        cls = request.cls
+        cls.params, cls.config = world_to_jax(make_ltm_world())
+        cls.state_ref = simulate(cls.params, cls.config)
+
+    @pytest.fixture(scope="class")
+    def grad_ref(self, request):
+        """Gradient of TTT on the default (non-checkpointed) path."""
+        cls = request.cls
+        return jax.grad(lambda p: total_travel_time(simulate(p, cls.config), cls.config))(cls.params)
 
     @pytest.mark.parametrize("ce", CE_VALUES)
     def test_state_matches(self, ce):
@@ -78,16 +83,16 @@ class TestSimulateCheckpoint:
                            np.array(state.cum_departure), atol=1e-5)
 
     @pytest.mark.parametrize("ce", CE_VALUES)
-    def test_grad_matches(self, ce):
+    def test_grad_matches(self, ce, grad_ref):
         grad = jax.grad(
             lambda p: total_travel_time(
                 simulate(p, self.config, checkpoint_every=ce), self.config)
         )(self.params)
-        assert np.allclose(np.array(self.grad_ref.q_star),
+        assert np.allclose(np.array(grad_ref.q_star),
                            np.array(grad.q_star), atol=1e-4)
-        assert np.allclose(np.array(self.grad_ref.u),
+        assert np.allclose(np.array(grad_ref.u),
                            np.array(grad.u), atol=1e-4)
-        assert np.allclose(np.array(self.grad_ref.demand_rate),
+        assert np.allclose(np.array(grad_ref.demand_rate),
                            np.array(grad.demand_rate), atol=1e-4)
 
     def test_invalid_checkpoint_every(self):
@@ -100,15 +105,20 @@ class TestSimulateCheckpoint:
 class TestSimulateDuoCheckpoint:
     """simulate_duo() with checkpoint_every matches the default path."""
 
-    def setup_method(self):
-        W = make_duo_world()
-        self.params, self.config = world_to_jax(W)
-        self.state_ref = simulate_duo(self.params, self.config)
-        self.grad_ref = jax.grad(
-            lambda p: total_travel_time(simulate_duo(p, self.config), self.config)
-        )(self.params)
+    @pytest.fixture(autouse=True, scope="class")
+    def setup(self, request):
+        """Build the scenario and the reference state once for the class."""
+        cls = request.cls
+        cls.params, cls.config = world_to_jax(make_duo_world())
+        cls.state_ref = simulate_duo(cls.params, cls.config)
 
-    @pytest.mark.parametrize("ce", CE_VALUES)
+    @pytest.fixture(scope="class")
+    def grad_ref(self, request):
+        """Gradient of TTT on the default (non-checkpointed) path."""
+        cls = request.cls
+        return jax.grad(lambda p: total_travel_time(simulate_duo(p, cls.config), cls.config))(cls.params)
+
+    @pytest.mark.parametrize("ce", CE_VALUES_DUO)
     def test_state_matches(self, ce):
         state = simulate_duo(self.params, self.config, checkpoint_every=ce)
         assert np.allclose(np.array(self.state_ref.cum_arrival),
@@ -116,36 +126,14 @@ class TestSimulateDuoCheckpoint:
         assert np.allclose(np.array(self.state_ref.cum_departure_d),
                            np.array(state.cum_departure_d), atol=1e-5)
 
-    @pytest.mark.parametrize("ce", CE_VALUES)
-    def test_grad_matches(self, ce):
+    @pytest.mark.parametrize("ce", CE_VALUES_DUO)
+    def test_grad_matches(self, ce, grad_ref):
         grad = jax.grad(
             lambda p: total_travel_time(
                 simulate_duo(p, self.config, checkpoint_every=ce), self.config)
         )(self.params)
-        assert np.allclose(np.array(self.grad_ref.q_star),
+        assert np.allclose(np.array(grad_ref.q_star),
                            np.array(grad.q_star), atol=1e-4)
-        assert np.allclose(np.array(self.grad_ref.od_demand_rate),
-                           np.array(grad.od_demand_rate), atol=1e-4)
-
-
-class TestSimulateAonCheckpoint:
-    """simulate_aon() passes checkpoint_every through to simulate_duo."""
-
-    def test_state_and_grad_match(self):
-        W = make_duo_world()
-        params, config = world_to_jax(W)
-        state_ref = simulate_aon(params, config)
-        state = simulate_aon(params, config, checkpoint_every=60)
-        assert np.allclose(np.array(state_ref.cum_arrival),
-                           np.array(state.cum_arrival), atol=1e-5)
-
-        grad_ref = jax.grad(
-            lambda p: total_travel_time(simulate_aon(p, config), config)
-        )(params)
-        grad = jax.grad(
-            lambda p: total_travel_time(
-                simulate_aon(p, config, checkpoint_every=60), config)
-        )(params)
         assert np.allclose(np.array(grad_ref.od_demand_rate),
                            np.array(grad.od_demand_rate), atol=1e-4)
 

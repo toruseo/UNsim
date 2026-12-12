@@ -24,7 +24,7 @@ import jax.numpy as jnp
 
 def create_world_2routes():
     W = World(name="", deltat=5, tmax=4000, print_mode=0,
-              route_choice="duo_logit")
+              route_choice="duo_logit", duo_travel_time="instant")
     W.LOGIT_TEMPERATURE = 60.0
     W.addNode("orig", 0, 0)
     W.addNode("mid1", 1, 1)

@@ -40,8 +40,8 @@ def _invert_cum(cum_array, N, dt, tmax):
     Returns
     -------
     float
-        Time (s) when cum_array first reaches N. Linear interpolation
-        within timesteps for sub-step accuracy.
+        Time (s) when cum_array first reaches N.
+        Linear interpolation within timesteps for sub-step accuracy.
     """
     if N <= cum_array[0]:
         return 0.0
@@ -103,8 +103,7 @@ class Analyzer:
     def basic_analysis(s):
         """Compute basic aggregate statistics.
 
-        Calculates trip_all, trip_completed, total_travel_time,
-        average_travel_time, and average_delay.
+        Calculates trip_all, trip_completed, total_travel_time, average_travel_time, and average_delay.
         """
         W = s.W
         dt = W.DELTAT
@@ -114,7 +113,7 @@ class Analyzer:
             s.trip_all += flow * (t_end - t_start)
 
         s.trip_completed = 0
-        if W.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
+        if W.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
             # DUO absorbs traffic via node.absorbed_count in step 7
             for node in W.NODES:
                 s.trip_completed += node.absorbed_count
@@ -170,8 +169,7 @@ class Analyzer:
         Returns
         -------
         pandas.DataFrame
-            Columns: link, start_node, end_node, traffic_volume,
-            vehicles_remain, free_travel_time, average_travel_time.
+            Columns: link, start_node, end_node, traffic_volume, vehicles_remain, free_travel_time, average_travel_time.
         """
         W = s.W
         dt = W.DELTAT
@@ -205,10 +203,8 @@ class Analyzer:
     def _link_exit_time(s, link, t_enter):
         """Compute exit time from a link's downstream end, entering at t_enter.
 
-        Uses the Newell formula: the N-th vehicle (N = cum_arrival(t_enter))
-        exits at t_exit = max(t_enter + d/u, invert(cum_departure, N)).
-        The first term is the free-flow constraint (cannot travel faster than u),
-        the second is the queuing constraint (must wait for preceding vehicles).
+        Uses the Newell formula: the N-th vehicle (N = cum_arrival(t_enter)) exits at t_exit = max(t_enter + d/u, invert(cum_departure, N)).
+        The first term is the free-flow constraint (cannot travel faster than u), the second is the queuing constraint (must wait for preceding vehicles).
 
         Parameters
         ----------
@@ -219,7 +215,8 @@ class Analyzer:
         Returns
         -------
         float
-            Time exiting the link's downstream end (s). inf if not within TMAX.
+            Time exiting the link's downstream end (s).
+            inf if not within TMAX.
         """
         W = s.W
         dt = W.DELTAT
@@ -237,8 +234,7 @@ class Analyzer:
     def travel_time(s, orig, dest, t_depart, path=None):
         """Compute travel time from node orig to node dest departing at t_depart.
 
-        By default, finds the time-dependent shortest path using Dijkstra with
-        actual (congestion-dependent) link travel times from cumulative counts.
+        By default, finds the time-dependent shortest path using Dijkstra with actual (congestion-dependent) link travel times from cumulative counts.
         LTM satisfies FIFO, so Dijkstra yields the optimal solution.
 
         Parameters
@@ -250,14 +246,14 @@ class Analyzer:
         t_depart : float
             Departure time (s).
         path : list[str|Link] or None, optional
-            Explicit path as ordered list of links. None for time-dependent
-            shortest path (default).
+            Explicit path as ordered list of links.
+            None for time-dependent shortest path (default).
 
         Returns
         -------
         float
-            Travel time (s). Returns inf if the vehicle does not arrive
-            within the simulation period.
+            Travel time (s).
+            Returns inf if the vehicle does not arrive within the simulation period.
         """
         W = s.W
         orig = W.get_node(orig)
@@ -326,12 +322,12 @@ class Analyzer:
         Parameters
         ----------
         links : Link or str or list[Link|str] or None, optional
-            Link(s) to plot. Accepts Link objects or names. None for all links.
+            Link(s) to plot.
+            Accepts Link objects or names.
+            None for all links.
         mode : str, optional
-            "density" or "k" for density, "flow" or "q" for flow,
-            "speed" or "v" for speed, "N" for cumulative count contours.
-            "k_norm" / "q_norm" / "v_norm" for normalized values
-            (k/kappa, q/q*, v/u per link).
+            "density" or "k" for density, "flow" or "q" for flow, "speed" or "v" for speed, "N" for cumulative count contours.
+            "k_norm" / "q_norm" / "v_norm" for normalized values (k/kappa, q/q*, v/u per link).
         figsize : tuple, optional
             Figure size.
         xlim : tuple or None, optional
@@ -347,9 +343,11 @@ class Analyzer:
         nx : int, optional
             Number of space grid points per link.
         vmin : float or None, optional
-            Minimum value for colormap. None for auto.
+            Minimum value for colormap.
+            None for auto.
         vmax : float or None, optional
-            Maximum value for colormap. None for auto.
+            Maximum value for colormap.
+            None for auto.
 
         Returns
         -------
@@ -378,8 +376,7 @@ class Analyzer:
             "k_norm": "viridis_r", "q_norm": "Blues", "v_norm": "viridis",
         }
         cm = cmap or default_cmaps.get(mode, "viridis")
-        # Copy the colormap so near-zero cells can be rendered white
-        # without mutating any globally-shared Colormap instance.
+        # Copy the colormap so near-zero cells can be rendered white without mutating any globally-shared Colormap instance.
         cm_obj = plt.get_cmap(cm).copy()
         cm_obj.set_bad("white")
         pcm_last = None
@@ -410,11 +407,9 @@ class Analyzer:
             link_Z.append((xs, T, X, Z))
 
         # Determine shared color scale across all links.
-        # Per-link normalized modes already share a [0, 1] scale by definition,
-        # so fix vmin/vmax to that range. Absolute modes use the union of
-        # all links' value ranges so that colors are comparable across links.
-        # Near-zero cells are excluded from the range so they do not compress
-        # the scale (they will be rendered white via the masked-array path).
+        # Per-link normalized modes already share a [0, 1] scale by definition, so fix vmin/vmax to that range.
+        # Absolute modes use the union of all links' value ranges so that colors are comparable across links.
+        # Near-zero cells are excluded from the range so they do not compress the scale (they will be rendered white via the masked-array path).
         zero_tol = 1e-6
         if mode in ("k_norm", "q_norm", "v_norm"):
             auto_vmin, auto_vmax = 0.0, 1.0
@@ -524,7 +519,8 @@ class Analyzer:
         Parameters
         ----------
         t : float or None, optional
-            Time (s). None for TMAX/2.
+            Time (s).
+            None for TMAX/2.
         figsize : tuple, optional
             Figure size.
         left_handed : bool, optional
@@ -627,7 +623,8 @@ class Analyzer:
         legend : bool, optional
             Show colorbar legend.
         show_labels : bool, optional
-            Show node name labels. Default True.
+            Show node name labels.
+            Default True.
 
         Returns
         -------
@@ -715,7 +712,8 @@ class Analyzer:
         dpi : int, optional
             Image resolution.
         file_name : str or None, optional
-            Output GIF path. None for "out_{name}.gif".
+            Output GIF path.
+            None for "out_{name}.gif".
 
         Returns
         -------
@@ -798,8 +796,7 @@ class Analyzer:
         """Create animated GIF with link-level aggregated traffic state.
 
         Each link is drawn as a single line segment.
-        Width represents the number of vehicles on the link,
-        and color represents link-average speed (viridis colormap).
+        Width represents the number of vehicles on the link, and color represents link-average speed (viridis colormap).
         Suitable for getting an overview of large networks.
 
         Parameters
@@ -821,7 +818,8 @@ class Analyzer:
         dpi : int, optional
             Image resolution.
         file_name : str or None, optional
-            Output GIF path. None for "out_{name}_linkbased.gif".
+            Output GIF path.
+            None for "out_{name}_linkbased.gif".
 
         Returns
         -------
@@ -836,8 +834,7 @@ class Analyzer:
         minx, maxx, miny, maxy = s._network_extents()
         dt = W.DELTAT
 
-        # Pre-compute max vehicle count across all links and time
-        # for consistent width scaling
+        # Pre-compute max vehicle count across all links and time for consistent width scaling
         max_vehicles = 1.0
         for link in W.LINKS:
             for ti in range(len(link.cum_arrival)):

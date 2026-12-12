@@ -16,7 +16,7 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 requires-python = ">=3.10"
-dependencies = ["numpy", "pandas", "matplotlib", "pillow", "pytest"] #jax must be installed by user as the optimal version depends on the hard/software env
+dependencies = ["numpy", "scipy", "pandas", "matplotlib", "pillow", "pytest"] #jax must be installed by user as the optimal version depends on the hard/software env
 dynamic = ["version"]
 
 [project.urls]

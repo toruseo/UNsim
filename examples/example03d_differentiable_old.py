@@ -20,7 +20,7 @@ import jax.numpy as jnp
 
 # --- Build scenario (same API as non-differentiable version) ---
 
-W = World(name="", deltat=5, tmax=2000, print_mode=0)
+W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
 W.addNode("orig1", 0, 0)
 W.addNode("orig2", 0, 2)
 W.addNode("merge", 1, 1)

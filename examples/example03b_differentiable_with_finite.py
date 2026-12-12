@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 # --- Build scenario (same API as non-differentiable version) ---
 
 def create_World():
-    W = World(name="", deltat=5, tmax=2000, print_mode=1, show_mode=1, save_mode=1)
+    W = World(name="", deltat=5, tmax=2000, print_mode=1, show_mode=1, save_mode=1, route_choice="fix", duo_travel_time="instant")
     W.addNode("orig1", 0, 0)
     W.addNode("orig2", 0, 2)
     W.addNode("merge", 1, 1)
