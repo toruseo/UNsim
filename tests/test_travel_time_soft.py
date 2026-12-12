@@ -1,7 +1,6 @@
 """
 Tests for autodiff-compatible travel time functions.
-Verifies travel_time_soft, logsum_travel_time, travel_time_auto,
-and their building blocks (invert_interp_batch, link_exit_time_batch).
+Verifies travel_time_soft, logsum_travel_time, travel_time_auto, and their building blocks (invert_interp_batch, link_exit_time_batch).
 
 Requires JAX.
 """
@@ -70,6 +69,13 @@ def make_y_network():
               free_flow_speed=10, jam_density=0.2)
     W.adddemand("orig", "dest", 0, 500, 0.2)
     return W
+
+
+@pytest.fixture(scope="module")
+def y_network_run():
+    """(params, config, state) of the Y-network (forward-only DUO), simulated once for the module."""
+    params, config = world_to_jax(make_y_network())
+    return params, config, simulate_duo(params, config, differentiable=False)
 
 
 def make_bottleneck_network():
@@ -176,8 +182,7 @@ class TestTravelTimeSoft:
     """Tests for the fully-differentiable soft routing travel time."""
 
     def test_2link_straight_low_temp(self):
-        """On a straight road (no route choice), travel_time_soft matches
-        travel_time at low temperature."""
+        """On a straight road (no route choice), travel_time_soft matches travel_time at low temperature."""
         W = make_2link_network()
         params, config = world_to_jax(W)
         state = simulate(params, config)
@@ -191,11 +196,9 @@ class TestTravelTimeSoft:
         assert abs(tt_soft - tt_fixed) < 2.0, \
             f"Soft={tt_soft:.1f} vs fixed={tt_fixed:.1f}"
 
-    def test_y_network_expected_tt(self):
+    def test_y_network_expected_tt(self, y_network_run):
         """On Y-network, expected TT is between the fast and slow path TTs."""
-        W = make_y_network()
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config, differentiable=False)
+        params, config, state = y_network_run
 
         t_dep = 100.0
         fast_tt = 1000/20 + 500/20   # 75s
@@ -207,8 +210,8 @@ class TestTravelTimeSoft:
         assert fast_tt - 5.0 <= tt_soft <= slow_tt + 5.0, \
             f"Soft TT={tt_soft:.1f} not in [{fast_tt}, {slow_tt}]"
 
-    def test_gradient_finite(self):
-        """jax.grad of travel_time_soft produces finite, non-zero gradients."""
+    def test_gradient_finite_under_jit(self):
+        """travel_time_soft and its jax.grad work under jax.jit and give finite values."""
         W = make_2link_network()
         params, config = world_to_jax(W)
 
@@ -217,23 +220,10 @@ class TestTravelTimeSoft:
             return travel_time_soft(0, 2, 100.0, s, p, config,
                                     temperature=60.0)
 
-        grads = jax.grad(loss)(params)
-        # Check u (free-flow speed) gradient: should be finite and non-zero
-        assert jnp.all(jnp.isfinite(grads.u)), f"Non-finite u grads: {grads.u}"
-
-    def test_jit_compatible(self):
-        """travel_time_soft works under jax.jit."""
-        W = make_2link_network()
-        params, config = world_to_jax(W)
-        state = simulate(params, config)
-
-        @jax.jit
-        def compute(s, p):
-            return travel_time_soft(0, 2, 100.0, s, p, config,
-                                    temperature=60.0)
-
-        tt = float(compute(state, params))
+        tt, grads = jax.jit(jax.value_and_grad(loss))(params)
         assert jnp.isfinite(tt) and tt > 0, f"JIT result: {tt}"
+        # Check u (free-flow speed) gradient: should be finite
+        assert jnp.all(jnp.isfinite(grads.u)), f"Non-finite u grads: {grads.u}"
 
 
 # ================================================================
@@ -255,14 +245,13 @@ class TestLogsumTravelTime:
         tt_logsum = float(logsum_travel_time(0, 2, t_dep, state, params, config,
                                              temperature=60.0))
 
-        # Logsum is a lower bound (soft-min <= min), so it can be slightly
-        # less than actual TT, but should be in the right ballpark.
+        # Logsum is a lower bound (soft-min <= min), so it can be slightly less than actual TT, but should be in the right ballpark.
         assert tt_logsum > 0, f"Logsum TT should be positive: {tt_logsum}"
         assert abs(tt_logsum - expected_tt) / expected_tt < 0.5, \
             f"Logsum={tt_logsum:.1f} too far from expected={expected_tt:.1f}"
 
-    def test_gradient_finite(self):
-        """Gradient of logsum_travel_time is finite."""
+    def test_gradient_finite_under_jit(self):
+        """logsum_travel_time and its jax.grad work under jax.jit and give finite values."""
         W = make_2link_network()
         params, config = world_to_jax(W)
 
@@ -271,14 +260,13 @@ class TestLogsumTravelTime:
             return logsum_travel_time(0, 2, 100.0, s, p, config,
                                       temperature=60.0)
 
-        grads = jax.grad(loss)(params)
+        tt, grads = jax.jit(jax.value_and_grad(loss))(params)
+        assert jnp.isfinite(tt) and tt > 0, f"JIT result: {tt}"
         assert jnp.all(jnp.isfinite(grads.u)), f"Non-finite u grads: {grads.u}"
 
-    def test_y_network_bounded(self):
+    def test_y_network_bounded(self, y_network_run):
         """Logsum value is less than or equal to min-cost path."""
-        W = make_y_network()
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config, differentiable=False)
+        params, config, state = y_network_run
 
         t_dep = 100.0
         fast_tt = 1000/20 + 500/20  # 75s (min-cost path)
@@ -290,20 +278,6 @@ class TestLogsumTravelTime:
         assert tt_logsum <= fast_tt + 5.0, \
             f"Logsum={tt_logsum:.1f} should be <= min-cost={fast_tt:.1f}"
 
-    def test_jit_compatible(self):
-        """logsum_travel_time works under jax.jit."""
-        W = make_2link_network()
-        params, config = world_to_jax(W)
-        state = simulate(params, config)
-
-        @jax.jit
-        def compute(s, p):
-            return logsum_travel_time(0, 2, 100.0, s, p, config,
-                                      temperature=60.0)
-
-        tt = float(compute(state, params))
-        assert jnp.isfinite(tt) and tt > 0, f"JIT result: {tt}"
-
 
 # ================================================================
 # Test travel_time_auto
@@ -313,23 +287,21 @@ class TestTravelTimeAuto:
     """Tests for the auto-path-extraction travel time."""
 
     def test_matches_travel_time_straight(self):
-        """On a straight road, auto version matches explicit path version."""
+        """On a straight road, auto version (under jax.jit) matches explicit path version."""
         W = make_2link_network()
         params, config = world_to_jax(W)
         state = simulate(params, config)
 
         t_dep = 100.0
         tt_fixed = float(travel_time([0, 1], t_dep, state, params, config))
-        tt_auto = float(travel_time_auto(0, 2, t_dep, state, params, config))
+        tt_auto = float(jax.jit(lambda s, p: travel_time_auto(0, 2, t_dep, s, p, config))(state, params))
 
         assert abs(tt_auto - tt_fixed) < 2.0, \
             f"Auto={tt_auto:.1f} vs fixed={tt_fixed:.1f}"
 
-    def test_y_network_shortest_path(self):
+    def test_y_network_shortest_path(self, y_network_run):
         """On Y-network, auto version picks the fast path."""
-        W = make_y_network()
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config, differentiable=False)
+        params, config, state = y_network_run
 
         t_dep = 100.0
         fast_tt = 1000/20 + 500/20  # 75s
@@ -338,31 +310,6 @@ class TestTravelTimeAuto:
 
         assert abs(tt_auto - fast_tt) < 10.0, \
             f"Auto={tt_auto:.1f} should be near fast path={fast_tt:.1f}"
-
-    def test_gradient_partial(self):
-        """Gradient w.r.t. speed captures congestion effect (path fixed)."""
-        W = make_2link_network()
-        params, config = world_to_jax(W)
-
-        def loss(p):
-            s = simulate(p, config)
-            return travel_time_auto(0, 2, 100.0, s, p, config)
-
-        grads = jax.grad(loss)(params)
-        assert jnp.all(jnp.isfinite(grads.u)), f"Non-finite u grads: {grads.u}"
-
-    def test_jit_compatible(self):
-        """travel_time_auto works under jax.jit."""
-        W = make_2link_network()
-        params, config = world_to_jax(W)
-        state = simulate(params, config)
-
-        @jax.jit
-        def compute(s, p):
-            return travel_time_auto(0, 2, 100.0, s, p, config)
-
-        tt = float(compute(state, params))
-        assert jnp.isfinite(tt) and tt > 0, f"JIT result: {tt}"
 
 
 # ================================================================

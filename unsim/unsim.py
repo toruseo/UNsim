@@ -3,6 +3,9 @@ UNsim: Network Link Transmission Model (LTM) simulator.
 """
 
 import numpy as np
+import scipy.sparse
+import scipy.sparse.csgraph
+import scipy.sparse.linalg
 from bisect import bisect_right
 from collections import defaultdict
 from heapq import heappush, heappop
@@ -20,9 +23,11 @@ def equal_tolerance(val, check, rel_tol=0.1, abs_tol=0.0):
     check : float
         Expected value.
     rel_tol : float, optional
-        Relative tolerance. Default 0.1.
+        Relative tolerance.
+        Default 0.1.
     abs_tol : float, optional
-        Absolute tolerance. Default 0.0.
+        Absolute tolerance.
+        Default 0.0.
 
     Returns
     -------
@@ -77,7 +82,8 @@ def _fifo_lookup(cum_agg, cum_d, value, t_max):
     value : float
         Rank N on the aggregate curve.
     t_max : int
-        Largest timestep index allowed for tau. Values beyond cum_agg[t_max] are clipped to cum_d[:, t_max].
+        Largest timestep index allowed for tau.
+        Values beyond cum_agg[t_max] are clipped to cum_d[:, t_max].
 
     Returns
     -------
@@ -90,15 +96,12 @@ def _fifo_lookup(cum_agg, cum_d, value, t_max):
     j = min(max(j, 0), t_max - 1)
     lo = cum_agg[j]
     hi = cum_agg[j + 1]
-    # Segments narrower than _FLAT_TOL vehicles are treated as flat (same rule as the JAX version,
-    # where 1/(hi - lo) of a denormal-sized segment would overflow in the backward pass)
+    # Segments narrower than _FLAT_TOL vehicles are treated as flat (same rule as the JAX version, where 1/(hi - lo) of a denormal-sized segment would overflow in the backward pass)
     if hi - lo > _FLAT_TOL:
         frac = min(max((value - lo) / (hi - lo), 0.0), 1.0)
     else:
         frac = 0.0
-    # Exact endpoints and a + frac*(b-a) form (exact where a == b), so that a
-    # destination absent from the segment gets exactly zero: the INM blocks on
-    # any positive turning fraction, so rounding dust must not leak into cohorts.
+    # Exact endpoints and a + frac*(b-a) form (exact where a == b), so that a destination absent from the segment gets exactly zero: the INM blocks on any positive turning fraction, so rounding dust must not leak into cohorts.
     if frac >= 1.0:
         return cum_d[:, j + 1].copy()
     return cum_d[:, j] + frac * (cum_d[:, j + 1] - cum_d[:, j])
@@ -121,7 +124,8 @@ def _cohort_segments(cum_agg, cum_d, r0, r0_d, demand, dt, t_max, P, n_seg):
     r0 : float
         Rank of the first vehicle of the cohort (the cumulative departures so far).
     r0_d : np.ndarray
-        Per-destination cumulative departures so far, shape (n_dests,). Their sum is ``r0``.
+        Per-destination cumulative departures so far, shape (n_dests,).
+        Their sum is ``r0``.
     demand : float
         Size of the cohort as a flow rate (veh/s).
     dt : float
@@ -136,9 +140,11 @@ def _cohort_segments(cum_agg, cum_d, r0, r0_d, demand, dt, t_max, P, n_seg):
     Returns
     -------
     ends : np.ndarray, (n_seg,)
-        Flow (veh/s) that has left when each segment is exhausted. Non-decreasing, and the last entry is ``demand``.
+        Flow (veh/s) that has left when each segment is exhausted.
+        Non-decreasing, and the last entry is ``demand``.
     tf : np.ndarray, (n_seg, n_out)
-        Fraction of the routed vehicles of each segment that turn to each outlink. Rows sum to 1 (equal split for a segment without routed vehicles).
+        Fraction of the routed vehicles of each segment that turn to each outlink.
+        Rows sum to 1 (equal split for a segment without routed vehicles).
     """
     K = n_seg
     j0 = bisect_right(cum_agg, r0, 0, t_max + 1) - 1
@@ -225,6 +231,147 @@ def _inm_fifo(ends, tf, alpha, supplies, flow_capacity):
     return q_in, q_out[:J]
 
 
+RL_INF = 1e15  # sentinel of an unreachable destination in the recursive logit route choice
+
+
+def rl_backtrack_penalty(ff_cost, link_from, link_to, dest_ids, n_nodes, alpha):
+    """Backtrack penalty of the recursive logit route choice, computed once from the free-flow costs.
+
+    pi[o, s] = alpha * max(0, phi[end(o), s] - phi[start(o), s]), where phi[n, s] is the shortest free-flow cost from node n to destination s (Dijkstra on the reversed network).
+    Links that move toward the destination have no penalty; every cycle whose potential is not constant has a positive total penalty.
+
+    Parameters
+    ----------
+    ff_cost : np.ndarray, (n_links,)
+        Free-flow link costs (s).
+    link_from, link_to : np.ndarray, (n_links,) int
+        Start and end node index of each link.
+    dest_ids : np.ndarray, (n_dests,) int
+        Node index of each destination.
+    n_nodes : int
+    alpha : float
+        Penalty coefficient.
+
+    Returns
+    -------
+    np.ndarray, (n_links, n_dests)
+        Penalty (s).
+        ``RL_INF`` for links whose end node cannot reach the destination.
+    """
+    # Cheapest link of each node pair (a sparse matrix would sum parallel links)
+    pair = link_from.astype(np.int64) * n_nodes + link_to
+    order = np.lexsort((ff_cost, pair))
+    first = np.r_[True, pair[order][1:] != pair[order][:-1]]
+    sel = order[first]
+    reversed_net = scipy.sparse.csr_matrix((ff_cost[sel], (link_to[sel], link_from[sel])), shape=(n_nodes, n_nodes))
+    phi = scipy.sparse.csgraph.dijkstra(reversed_net, indices=dest_ids).T  # (n_nodes, n_dests), inf if unreachable
+    phi[np.isinf(phi)] = RL_INF
+    pi = alpha * np.maximum(0.0, phi[link_to] - phi[link_from])
+    pi[phi[link_to] >= RL_INF] = RL_INF
+    return pi
+
+
+def rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max):
+    """Check that the recursive logit value function has a fixed point for every destination.
+
+    The weight matrix of destination s on the non-destination nodes is M[n, n'] = sum_{o: n -> n'} exp(-cost_eff[o, s] / tau).
+    A fixed point exists iff its spectral radius is below 1.
+    Destinations whose maximum row sum is at most ``rho_max`` pass directly (sufficient condition).
+    For the others, the Z-matrix A = I - M / rho_max is a nonsingular M-matrix, i.e. the spectral radius of M is below ``rho_max``, iff the solution x of A x = 1 exists and is nonnegative; this sparse solve replaces the eigenvalues.
+    The spectral radius is computed only for the error message of a destination that fails.
+
+    Parameters
+    ----------
+    cost_eff : np.ndarray, (n_links, n_dests)
+        Effective free-flow link costs (free-flow time + backtrack penalty).
+    link_from, link_to : np.ndarray, (n_links,) int
+    dest_ids : np.ndarray, (n_dests,) int
+    n_nodes : int
+    tau : float
+        Logit temperature (s), the inverse of the scale parameter mu.
+    rho_max : float
+        Safety margin on the spectral radius.
+
+    Raises
+    ------
+    ValueError
+        If the spectral radius of some destination exceeds ``rho_max``.
+    """
+    w = np.exp(-cost_eff / tau)  # (n_links, n_dests)
+    eye = scipy.sparse.identity(n_nodes, format="csc")
+    ones = np.ones(n_nodes)
+    for di, dest in enumerate(dest_ids):
+        wd = w[:, di].copy()
+        wd[link_from == dest] = 0.0  # no transitions out of the destination
+        if np.bincount(link_from, weights=wd, minlength=n_nodes).max() <= rho_max:
+            continue
+        M = scipy.sparse.csc_matrix((wd, (link_from, link_to)), shape=(n_nodes, n_nodes))  # parallel links are summed
+        x = scipy.sparse.linalg.spsolve(eye - M / rho_max, ones)  # NaN if singular
+        if np.all(x >= 0.0):
+            continue
+        rho = float(np.max(np.abs(np.linalg.eigvals(M.toarray()))))
+        if rho > rho_max:
+            raise ValueError(
+                f"duo_rl: the value function of destination node {int(dest)} has no fixed point within the safety margin "
+                f"(spectral radius {rho:.3f} > rl_rho_max={rho_max}). Raise logit_temperature or rl_alpha_dial.")
+
+
+def rl_route_prob_np(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, n_iter):
+    """Branching probabilities of the node-based recursive logit (NumPy reference).
+
+    Soft Bellman iteration of the value function V[n, s] = -tau * log sum_{o in out(n)} exp(-(cost_eff[o, s] + V[end(o), s]) / tau) from V = RL_INF (0 at the destination), ``n_iter`` times; then p[o, s] = softmax over out(start(o)) of -(cost_eff[o, s] + V[end(o), s]) / tau.
+    The reductions over the outlinks of each node run on a padded (node, slot) layout instead of ufunc.at scatters.
+
+    Parameters
+    ----------
+    cost_eff : np.ndarray, (n_links, n_dests)
+        Effective link costs (s).
+    link_from, link_to : np.ndarray, (n_links,) int
+    dest_ids : np.ndarray, (n_dests,) int
+    n_nodes : int
+    tau : float
+        Logit temperature (s).
+    n_iter : int
+        Number of soft Bellman iterations.
+
+    Returns
+    -------
+    np.ndarray, (n_links, n_dests)
+        Fraction of destination-s traffic at node start(o) that takes link o.
+    """
+    n_dests = len(dest_ids)
+    ar = np.arange(n_dests)
+    is_dest = np.zeros((n_nodes, n_dests), dtype=bool)
+    is_dest[dest_ids, ar] = True
+    V = np.where(is_dest, 0.0, RL_INF)
+
+    # Links sorted by start node: the reductions over the outlinks of each node are segment reductions
+    order = np.argsort(link_from, kind="stable")
+    n_out = np.bincount(link_from, minlength=n_nodes)
+    has_out = n_out > 0
+    starts = (np.cumsum(n_out) - n_out)[has_out]
+    reps = n_out[has_out]
+    c_sorted, to_sorted = cost_eff[order], link_to[order]
+
+    def node_logsumexp(V):
+        # m: max logit over the outlinks, z: sum of e = exp(logit - m); rows of m and z are the nodes with outlinks
+        L = -(c_sorted + V[to_sorted]) / tau
+        m = np.maximum.reduceat(L, starts, axis=0)
+        e = np.exp(L - np.repeat(m, reps, axis=0))
+        return m, np.add.reduceat(e, starts, axis=0), e
+
+    for _ in range(n_iter):
+        m, z, _ = node_logsumexp(V)
+        V_new = np.full((n_nodes, n_dests), RL_INF)  # nodes without outlinks stay unreachable
+        V_new[has_out] = np.minimum(-tau * (m + np.log(z)), RL_INF)
+        V = np.where(is_dest, 0.0, V_new)
+
+    _, z, e = node_logsumexp(V)
+    p = np.empty_like(e)
+    p[order] = e / np.repeat(z, reps, axis=0)
+    return p
+
+
 class Node:
     """Network node.
 
@@ -239,13 +386,18 @@ class Node:
     y : float
         Y coordinate for visualization.
     flow_capacity : float, optional
-        Maximum flow rate through this node (veh/s). Default 1e10 (inactive).
+        Maximum flow rate through this node (veh/s).
+        Default 1e10 (inactive).
     diverge_ratio : dict[str, float] or None, optional
-        Diverge ratios {outlink_name: ratio}. Used when auto_diverge=False.
-        Ratios for pass-through flow should sum to 1.0. None for equal split.
+        Diverge ratios {outlink_name: ratio}.
+        Used when auto_diverge=False.
+        Ratios for pass-through flow should sum to 1.0.
+        None for equal split.
     absorption_ratio : float or None, optional
-        Fraction of inflow absorbed (destined for this node). 0 for pass-through.
-        Used when auto_diverge=False. None defaults to 0.
+        Fraction of inflow absorbed (destined for this node).
+        0 for pass-through.
+        Used when auto_diverge=False.
+        None defaults to 0.
     turning_fractions : dict[str, dict[str, float]] or None, optional
         Turning fraction matrix for general nodes (>=2 inlinks, >=2 outlinks).
         Format: {inlink_name: {outlink_name: fraction}}.
@@ -410,7 +562,8 @@ class Node:
         s.demand_queue_history.append(s.demand_queue)
 
     def _transfer_destination(s, t_index, demands, supplies):
-        """Destination node model. Accepts all incoming demand.
+        """Destination node model.
+        Accepts all incoming demand.
 
         Parameters
         ----------
@@ -453,7 +606,8 @@ class Node:
         s.absorbed_count += flow * s.absorption_ratio * s.W.DELTAT
 
     def _transfer_merge(s, t_index, demands, supplies):
-        """Merge node model. Uses mid-value formula for 2-link case.
+        """Merge node model.
+        Uses mid-value formula for 2-link case.
 
         Parameters
         ----------
@@ -509,7 +663,8 @@ class Node:
                 outlink.inflow_rate = sum(flows)
 
     def _transfer_diverge(s, t_index, demands, supplies):
-        """Diverge node model. Splits flow by diverge ratios.
+        """Diverge node model.
+        Splits flow by diverge ratios.
 
         Parameters
         ----------
@@ -573,8 +728,7 @@ class Node:
     def _transfer_general(s, t_index, demands, supplies):
         """General node model using the Incremental Node Model (Floetteroed 2011).
 
-        Handles arbitrary m-input x n-output nodes with turning fraction
-        matrix B[i][j] and merge priority alpha[i].
+        Handles arbitrary m-input x n-output nodes with turning fraction matrix B[i][j] and merge priority alpha[i].
 
         Parameters
         ----------
@@ -598,9 +752,7 @@ class Node:
         q_in = [0.0] * I
         q_out = [0.0] * J
         EPS = 1e-10
-        # Turning fractions below EPS_B do not count as "sending to j" in the FIFO
-        # blocking rule, so that numerically negligible per-destination flows cannot
-        # block an inlink (keeps Python and JAX results consistent).
+        # Turning fractions below EPS_B do not count as "sending to j" in the FIFO blocking rule, so that numerically negligible per-destination flows cannot block an inlink (keeps Python and JAX results consistent).
         EPS_B = 1e-6
 
         for _ in range(I + J + 1):
@@ -677,23 +829,31 @@ class Link:
     length : float
         Link length (m).
     free_flow_speed : float, optional
-        Free flow speed u (m/s). Default 20.
+        Free flow speed u (m/s).
+        Default 20.
     jam_density : float, optional
-        Jam density kappa (veh/m). Default 0.2.
+        Jam density kappa (veh/m).
+        Default 0.2.
     merge_priority : float, optional
-        Merge priority weight at downstream merge nodes. Default 1.
+        Merge priority weight at downstream merge nodes.
+        Default 1.
     capacity_out : float, optional
-        Maximum outflow rate (veh/s). Default 1e10 (inactive).
+        Maximum outflow rate (veh/s).
+        Default 1e10 (inactive).
     capacity_in : float, optional
-        Maximum inflow rate (veh/s). Default 1e10 (inactive).
+        Maximum inflow rate (veh/s).
+        Default 1e10 (inactive).
     capacity : float or None, optional
-        Link capacity q* (veh/s). Overrides default derivation.
+        Link capacity q* (veh/s).
+        Overrides default derivation.
     backward_wave_speed : float or None, optional
-        Congestion wave speed w (m/s). Overrides default derivation.
+        Congestion wave speed w (m/s).
+        Overrides default derivation.
     congestion_pricing : callable or None, optional
-        Dynamic congestion pricing function. Takes time (s) as input,
-        returns toll value in seconds (time equivalent). Used as
-        additional cost in DUO route choice. Default None (no toll).
+        Dynamic congestion pricing function.
+        Takes time (s) as input, returns toll value in seconds (time equivalent).
+        Used as additional cost in DUO route choice.
+        Default None (no toll).
 
     Attributes
     ----------
@@ -875,7 +1035,8 @@ class Link:
         t_seconds : float
             Time in seconds.
         x : float
-            Position from upstream end (m). 0 <= x <= length.
+            Position from upstream end (m).
+            0 <= x <= length.
 
         Returns
         -------
@@ -896,8 +1057,8 @@ class Link:
     def _compute_state_point(s, t, x):
         """Compute (q, k, v) at a point analytically from Newell's formula.
 
-        Determines free-flow or congested regime, then computes q from the
-        derivative of the active boundary curve. k and v follow from the FD.
+        Determines free-flow or congested regime, then computes q from the derivative of the active boundary curve.
+        k and v follow from the FD.
         This guarantees FD consistency (no numerical differentiation artifacts).
 
         Parameters
@@ -983,10 +1144,12 @@ class Link:
         Parameters
         ----------
         t : float or list[float]
-            Time (s). Scalar for a point, [t0, t1] for time-range average.
+            Time (s).
+            Scalar for a point, [t0, t1] for time-range average.
         x : float or list[float] or None, optional
-            Position from upstream end (m). Scalar for a point,
-            [x0, x1] for space-range average. None for link midpoint.
+            Position from upstream end (m).
+            Scalar for a point, [x0, x1] for space-range average.
+            None for link midpoint.
 
         Returns
         -------
@@ -1022,10 +1185,12 @@ class Link:
         Parameters
         ----------
         t : float or list[float]
-            Time (s). Scalar for a point, [t0, t1] for time-range average.
+            Time (s).
+            Scalar for a point, [t0, t1] for time-range average.
         x : float or list[float] or None, optional
-            Position from upstream end (m). Scalar for a point,
-            [x0, x1] for space-range average. None for link midpoint.
+            Position from upstream end (m).
+            Scalar for a point, [x0, x1] for space-range average.
+            None for link midpoint.
 
         Returns
         -------
@@ -1060,10 +1225,12 @@ class Link:
         Parameters
         ----------
         t : float or list[float]
-            Time (s). Scalar for a point, [t0, t1] for time-range average.
+            Time (s).
+            Scalar for a point, [t0, t1] for time-range average.
         x : float or list[float] or None, optional
-            Position from upstream end (m). Scalar for a point,
-            [x0, x1] for space-range average. None for link midpoint.
+            Position from upstream end (m).
+            Scalar for a point, [x0, x1] for space-range average.
+            None for link midpoint.
 
         Returns
         -------
@@ -1089,7 +1256,8 @@ class Link:
             "avg_density" -- single average density k_avg=(N_U-N_D)/L -> FD -> tau=L/v.
             "multipoint" -- spatial integration with N(t,x) curves (default).
         n_segments : int, optional
-            Number of segments for multipoint method. Default 10.
+            Number of segments for multipoint method.
+            Default 10.
 
         Returns
         -------
@@ -1184,54 +1352,63 @@ class World:
     name : str, optional
         Scenario name.
     deltat : float or None, optional
-        Simulation timestep width (s). None (default) for automatic setting
-        as min(d_l/u_l) across all links.
+        Simulation timestep width (s).
+        None (default) for automatic setting as min(d_l/u_l) across all links.
     tmax : float, optional
         Total simulation duration (s).
     print_mode : int, optional
-        Print progress messages. Default 1.
+        Print progress messages.
+        Default 1.
     save_mode : int, optional
-        Save results. Default 1.
+        Save results.
+        Default 1.
     reaction_time : float, optional
-        Reaction time for FD computation (s). Default 1.
+        Reaction time for FD computation (s).
+        Default 1.
     auto_diverge : bool, optional
-        If True, automatically compute diverge/absorption ratios from OD demand
-        composition and shortest paths. If False (default), use ratios specified
-        in addNode (diverge_ratio, absorption_ratio).
+        If True, automatically compute diverge/absorption ratios from OD demand composition and shortest paths.
+        If False (default), use ratios specified in addNode (diverge_ratio, absorption_ratio).
     route_choice : str or None, optional
-        "fix", "aon", "duo", "duo_multipoint" or "duo_logit" (default). None is
-        the same as "duo_logit".
+        "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default) or "duo_rl".
+        None is the same as "duo_logit".
+        "duo_rl" is the node-based recursive logit: at each node the outlinks are chosen by a logit on link cost + expected minimum cost (logsum) of the downstream node.
     logit_temperature : float, optional
-        Temperature (s) of the logit route choice. Default 60.
+        Temperature (s) of the logit route choice ("duo_logit" and "duo_rl").
+        Default 60.
+    rl_alpha_dial : float, optional
+        "duo_rl" only.
+        Coefficient of the backtrack penalty alpha * max(0, phi[end] - phi[start]) added to the cost of each link, where phi is the free-flow shortest time to the destination.
+        Default 1.5.
+    rl_gamma_adj : float, optional
+        "duo_rl" only (JAX).
+        Damping factor of the adjoint iteration of the implicit gradient.
+        1 is the exact gradient at the fixed point.
+        Default 0.99.
+    rl_n_iter : int, optional
+        "duo_rl" only.
+        Number of soft Bellman iterations of the value function and of the adjoint iteration.
+        Default 50.
+    rl_rho_max : float, optional
+        "duo_rl" only.
+        Safety margin of the existence check of the value function: the spectral radius of the free-flow weight matrix of each destination must not exceed it.
+        Default 0.9.
     node_fifo : str, optional
-        Per-destination allocation at nodes in the destination-aware modes
-        ("aon", "duo", "duo_multipoint", "duo_logit"). "fix" is a single-commodity
-        model without destination classes, so the option has no effect there.
-        "strict" (default): FIFO by the inverse mapping of the cumulative curves,
-        N_D^s(t) = N_U^s(tau), N_U(tau) = N_D(t). The node model runs on the
-        FIFO segments of each inlink's sending cohort (vehicles that entered in
-        the same timestep), so the flows into the outlinks follow the
-        vehicles that leave.
+        Per-destination allocation at nodes in the destination-aware modes ("aon", "duo", "duo_multipoint", "duo_logit").
+        "fix" is a single-commodity model without destination classes, so the option has no effect there.
+        "strict" (default): FIFO by the inverse mapping of the cumulative curves, N_D^s(t) = N_U^s(tau), N_U(tau) = N_D(t).
+        The node model runs on the FIFO segments of each inlink's sending cohort (vehicles that entered in the same timestep), so the flows into the outlinks follow the vehicles that leave.
+        "coarse": lightweight approximation.
+        Departures are allocated in proportion to the composition of all vehicles that have entered the link, turning fractions from the composition of the vehicles on the inlinks (shared by all inlinks of a node), and origin queues depart in proportion to the queued composition.
+        Does not need the per-destination arrival history and violates FIFO.
     fifo_segments : int, optional
-        Number of FIFO segments into which each sending cohort is split in the
-        node model of node_fifo="strict". Default 4. A cohort with more arrival
-        timesteps keeps its first ``fifo_segments - 1`` ones apart and merges
-        the rest. With 1 the whole cohort is one segment (simplified mode):
-        the turning fractions follow the composition of the whole cohort, the
-        node model needs fewer iterations, and the inflow of a link can exceed
-        its supply in the steps in which the composition of a cohort changes.
-        "coarse": lightweight approximation. Departures are allocated in
-        proportion to the composition of all vehicles that have entered the link,
-        turning fractions from the composition of the vehicles on the inlinks
-        (shared by all inlinks of a node), and origin queues depart in proportion
-        to the queued composition. Does not need the per-destination arrival
-        history and violates FIFO.
+        Number of FIFO segments into which each sending cohort is split in the node model of node_fifo="strict".
+        Default 4.
+        A cohort with more arrival timesteps keeps its first ``fifo_segments - 1`` ones apart and merges the rest.
+        With 1 the whole cohort is one segment (simplified mode): the turning fractions follow the composition of the whole cohort, the node model needs fewer iterations, and the inflow of a link can exceed its supply in the steps in which the composition of a cohort changes.
     duo_travel_time : str, optional
-        Link travel times used by the route choice of "duo", "duo_multipoint" and
-        "duo_logit" at each route update.
+        Link travel times used by the route choice of "duo", "duo_multipoint" and "duo_logit" at each route update.
         "instant": instantaneous travel times at the route update step.
-        "average" (default): mean of the instantaneous travel times of the steps after the
-        previous route update up to and including the route update step.
+        "average" (default): mean of the instantaneous travel times of the steps after the previous route update up to and including the route update step.
 
     Attributes
     ----------
@@ -1247,7 +1424,9 @@ class World:
                  save_mode=1, show_mode=0, reaction_time=1,
                  random_seed=None, auto_diverge=False,
                  route_choice="duo_logit", logit_temperature=60.0, node_fifo="strict",
-                 duo_travel_time="average", fifo_segments=4, **kwargs):
+                 duo_travel_time="average", fifo_segments=4,
+                 rl_alpha_dial=1.5, rl_gamma_adj=0.99, rl_n_iter=50, rl_rho_max=0.9,
+                 **kwargs):
         if node_fifo not in ("strict", "coarse"):
             raise ValueError(f"node_fifo must be 'strict' or 'coarse', got {node_fifo!r}")
         s.NODE_FIFO = node_fifo
@@ -1262,11 +1441,15 @@ class World:
         s.TMAX = tmax
         s.REACTION_TIME = reaction_time
         s.AUTO_DIVERGE = auto_diverge
-        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default)
+        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default), "duo_rl"
         if route_choice is None:
             route_choice = "duo_logit"
         s.ROUTE_CHOICE = route_choice
         s.LOGIT_TEMPERATURE = logit_temperature
+        s.RL_ALPHA_DIAL = rl_alpha_dial
+        s.RL_GAMMA_ADJ = rl_gamma_adj
+        s.RL_N_ITER = int(rl_n_iter)
+        s.RL_RHO_MAX = rl_rho_max
         s.print_mode = print_mode
         s.save_mode = save_mode
 
@@ -1332,11 +1515,14 @@ class World:
         y : float, optional
             Y coordinate for visualization.
         flow_capacity : float, optional
-            Maximum flow rate through this node (veh/s). Default 1e10 (inactive).
+            Maximum flow rate through this node (veh/s).
+            Default 1e10 (inactive).
         diverge_ratio : dict[str, float] or None, optional
-            Diverge ratios {outlink_name: ratio}. Used when auto_diverge=False.
+            Diverge ratios {outlink_name: ratio}.
+            Used when auto_diverge=False.
         absorption_ratio : float or None, optional
-            Fraction of inflow absorbed at this node. Used when auto_diverge=False.
+            Fraction of inflow absorbed at this node.
+            Used when auto_diverge=False.
         turning_fractions : dict[str, dict[str, float]] or None, optional
             Turning fraction matrix for general nodes.
             Format: {inlink_name: {outlink_name: fraction}}.
@@ -1359,9 +1545,9 @@ class World:
                 **kwargs):
         """Add a link to the network.
 
-        FD is triangular. By default, derived from free_flow_speed, jam_density,
-        and reaction_time. Optionally override capacity and/or backward_wave_speed
-        directly; jam_density is then recomputed for consistency.
+        FD is triangular.
+        By default, derived from free_flow_speed, jam_density, and reaction_time.
+        Optionally override capacity and/or backward_wave_speed directly; jam_density is then recomputed for consistency.
 
         Parameters
         ----------
@@ -1374,23 +1560,31 @@ class World:
         length : float
             Link length (m).
         free_flow_speed : float, optional
-            Free flow speed u (m/s). Default 20.
+            Free flow speed u (m/s).
+            Default 20.
         jam_density : float, optional
-            Jam density kappa (veh/m). Default 0.2.
+            Jam density kappa (veh/m).
+            Default 0.2.
         merge_priority : float, optional
-            Merge priority weight. Default 1.
+            Merge priority weight.
+            Default 1.
         capacity_out : float, optional
-            Maximum outflow rate (veh/s). Default 1e10 (inactive).
+            Maximum outflow rate (veh/s).
+            Default 1e10 (inactive).
         capacity_in : float, optional
-            Maximum inflow rate (veh/s). Default 1e10 (inactive).
+            Maximum inflow rate (veh/s).
+            Default 1e10 (inactive).
         capacity : float or None, optional
-            Link capacity q* (veh/s). Overrides the default q*=u*w*kappa/(u+w).
+            Link capacity q* (veh/s).
+            Overrides the default q*=u*w*kappa/(u+w).
         backward_wave_speed : float or None, optional
-            Congestion wave speed w (m/s). Overrides w=1/(tau*kappa).
+            Congestion wave speed w (m/s).
+            Overrides w=1/(tau*kappa).
         congestion_pricing : callable or None, optional
-            Dynamic congestion pricing function. Takes time (s) as input,
-            returns toll value in seconds (time equivalent). Used as
-            additional cost in DUO route choice. Default None (no toll).
+            Dynamic congestion pricing function.
+            Takes time (s) as input, returns toll value in seconds (time equivalent).
+            Used as additional cost in DUO route choice.
+            Default None (no toll).
 
         Returns
         -------
@@ -1422,9 +1616,11 @@ class World:
         t_end : float
             Demand end time (s).
         flow : float, optional
-            Demand flow rate (veh/s). Specify either flow or volume.
+            Demand flow rate (veh/s).
+            Specify either flow or volume.
         volume : float, optional
-            Total demand volume (veh). Converted to flow internally.
+            Total demand volume (veh).
+            Converted to flow internally.
 
         Returns
         -------
@@ -1514,8 +1710,7 @@ class World:
     def _compute_diverge_and_absorption_ratios(s):
         """Compute diverge ratios and absorption ratios from demand composition.
 
-        For each node with outlinks, determines what fraction of flow is absorbed
-        (destined for this node) vs. passes through to each outlink.
+        For each node with outlinks, determines what fraction of flow is absorbed (destined for this node) vs. passes through to each outlink.
         """
         for node in s.NODES:
             if len(node.outlinks) == 0:
@@ -1564,8 +1759,7 @@ class World:
     def _apply_user_diverge_ratios(s):
         """Apply user-specified diverge ratios and absorption ratios from addNode.
 
-        For nodes without user specification, defaults to equal split (diverge)
-        and 0 absorption.
+        For nodes without user specification, defaults to equal split (diverge) and 0 absorption.
         """
         for node in s.NODES:
             # Absorption ratio
@@ -1596,8 +1790,7 @@ class World:
         """Finalize scenario setup before simulation.
 
         If deltat is None, automatically sets it to min(d_l/u_l) across all links.
-        Validates deltat constraint, initializes arrays, computes shortest paths,
-        diverge/absorption ratios, and creates Analyzer.
+        Validates deltat constraint, initializes arrays, computes shortest paths, diverge/absorption ratios, and creates Analyzer.
 
         Raises
         ------
@@ -1645,7 +1838,7 @@ class World:
         s._register_demands_to_origins()
 
         # DUO / AON initialization (per-destination tracking)
-        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
+        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
             # Sorted for a stable destination-axis ordering across runs.
             s._destinations = sorted(set(dest for _, dest, _, _, _ in s.demand_info))
             s._od_demands = {}  # {(orig, dest): [(t_start, t_end, flow)]}
@@ -1691,6 +1884,15 @@ class World:
             s._duo_link_from_idx = np.array([s._duo_node_idx[l.start_node.name] for l in s.LINKS], dtype=np.int32)
             s._duo_link_to_idx = np.array([s._duo_node_idx[l.end_node.name] for l in s.LINKS], dtype=np.int32)
             s._duo_dest_idx = {d: s._duo_node_idx[d] for d in s._destinations}
+
+            # duo_rl: backtrack penalty from the free-flow costs and existence check of the value function
+            if s.ROUTE_CHOICE == "duo_rl":
+                dest_ids = np.array([s._duo_dest_idx[d] for d in s._destinations], dtype=np.int32)
+                ff_cost = np.array([l.length / l.u for l in s.LINKS])
+                s._rl_pi = rl_backtrack_penalty(ff_cost, s._duo_link_from_idx, s._duo_link_to_idx, dest_ids, n_nodes, s.RL_ALPHA_DIAL)
+                s._rl_dest_ids = dest_ids
+                rl_check_existence(ff_cost[:, None] + s._rl_pi, s._duo_link_from_idx, s._duo_link_to_idx,
+                                   dest_ids, n_nodes, s.LOGIT_TEMPERATURE, s.RL_RHO_MAX)
 
             # Pre-compute link property arrays for vectorized travel time
             n_links = len(s.LINKS)
@@ -1758,8 +1960,7 @@ class World:
                 s._duo_orig_cum_dem_agg[node.name] = np.zeros(s.TSIZE + 1)
                 s._duo_orig_cum_out[node.name] = np.zeros((n_dests, s.TSIZE + 1))
 
-            # Pre-build per-origin demand arrays: {orig_name: np.array of shape (n_dests,)}
-            # for each distinct time window
+            # Pre-build per-origin demand arrays: {orig_name: np.array of shape (n_dests,)} for each distinct time window
             s._duo_demand_windows = {}  # {orig_name: [(t_start, t_end, demand_arr)]}
             for orig_name, dest_dict in s._duo_orig_demands.items():
                 windows = {}  # (t_start, t_end) -> demand_arr
@@ -1787,11 +1988,14 @@ class World:
         Parameters
         ----------
         backend : str, optional
-            Simulation backend. Only "jax" is supported.
+            Simulation backend.
+            Only "jax" is supported.
         route_update_interval : float or None, optional
-            Route update interval (s) for DUO route choice. None (default) uses the built-in default (300 s).
+            Route update interval (s) for DUO route choice.
+            None (default) uses the built-in default (300 s).
         toll_interval : float or None, optional
-            Toll discretization interval (s), independent of the route update interval. None couples it to the route update interval.
+            Toll discretization interval (s), independent of the route update interval.
+            None couples it to the route update interval.
 
         Returns
         -------
@@ -1818,19 +2022,19 @@ class World:
     def exec_simulation(s, duration_t=None):
         """Run the LTM simulation.
 
-        Executes the main loop: compute demand/supply, apply node models,
-        update cumulative counts. For route_choice="duo", runs the DUO
-        reactive assignment loop.
+        Executes the main loop: compute demand/supply, apply node models, update cumulative counts.
+        For route_choice="duo", runs the DUO reactive assignment loop.
 
         Parameters
         ----------
         duration_t : float or None, optional
-            Duration to simulate (s). None runs to completion.
+            Duration to simulate (s).
+            None runs to completion.
         """
         if not s.finalized:
             s.finalize_scenario()
 
-        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
+        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
             s._exec_duo(duration_t)
             return
 
@@ -1907,19 +2111,20 @@ class World:
         t_seconds : float
             Time (s) of the route update (used for the toll and, if ``link_tt_arr`` is None, the travel times).
         link_tt_arr : np.ndarray or None, optional
-            Link travel times (n_links,) for the route choice. None uses the instantaneous travel times at ``t_seconds``.
+            Link travel times (n_links,) for the route choice.
+            None uses the instantaneous travel times at ``t_seconds``.
 
         Returns
         -------
         tree_arr : np.ndarray, shape (n_dests, n_nodes), int32
-            tree_arr[di, ni] = link index of next hop toward destination di
-            from node ni. -1 if unreachable.
+            tree_arr[di, ni] = link index of next hop toward destination di from node ni.
+            -1 if unreachable.
         dist_arr : np.ndarray, shape (n_dests, n_nodes), float64
             dist_arr[di, ni] = shortest distance from node ni to dest di.
             Only returned when route_choice is "duo_logit".
         link_cost_arr : np.ndarray, shape (n_links,), float64
             Generalized link cost (travel time + toll).
-            Only returned when route_choice is "duo_logit".
+            Only returned when route_choice is "duo_logit" or "duo_rl".
         """
         if link_tt_arr is None:
             link_tt_arr = s._duo_link_tt(t_seconds)
@@ -1960,7 +2165,7 @@ class World:
             tree_arr[di] = prev_link_idx
             dist_arr[di] = dist
 
-        if s.ROUTE_CHOICE == "duo_logit":
+        if s.ROUTE_CHOICE in ("duo_logit", "duo_rl"):
             return tree_arr, dist_arr, link_cost_arr
         return tree_arr
 
@@ -1991,10 +2196,11 @@ class World:
         Parameters
         ----------
         duration_t : float or None
-            Duration to simulate (s). None runs to completion.
+            Duration to simulate (s).
+            None runs to completion.
         route_update_interval : int or None
-            Update shortest paths every N timesteps. None defaults to
-            max(1, int(120 / DELTAT)) (~2 minute interval).
+            Update shortest paths every N timesteps.
+            None defaults to max(1, int(120 / DELTAT)) (~2 minute interval).
         """
         if duration_t is not None:
             t_end = min(s.T + int(duration_t / s.DELTAT), s.TSIZE)
@@ -2004,8 +2210,7 @@ class World:
         dt = s.DELTAT
 
         # Route update frequency: default 5 minute interval.
-        # "aon" keeps the free-flow shortest paths (the trees computed at t=0 on empty links),
-        # matching unsim_diff.simulate_aon.
+        # "aon" keeps the free-flow shortest paths (the trees computed at t=0 on empty links), matching unsim_diff.simulate_aon.
         if s.ROUTE_CHOICE == "aon":
             route_update_interval = s.TSIZE + 1
         elif route_update_interval is None:
@@ -2035,9 +2240,9 @@ class World:
 
         tree_arr = None  # (n_dests, n_nodes) int32
         dist_arr = None  # (n_dests, n_nodes) float, for duo_logit
-        link_cost_arr = None  # (n_links,) float, for duo_logit
+        link_cost_arr = None  # (n_links,) float, for duo_logit and duo_rl
         route_P = None  # per-node routing matrices (n_dests, n_out)
-        use_logit = (s.ROUTE_CHOICE == "duo_logit")
+        use_logit = s.ROUTE_CHOICE in ("duo_logit", "duo_rl")
         strict = (s.NODE_FIFO == "strict")
         tt_average = (s.DUO_TRAVEL_TIME == "average" and s.ROUTE_CHOICE != "aon")
 
@@ -2075,8 +2280,7 @@ class World:
                     tree_arr = result
                 route_P = s._duo_route_matrices(tree_arr, dist_arr, link_cost_arr)
 
-            # Step 4 (coarse): Diverge ratios / turning fractions from the destination composition
-            # of all vehicles on the inlinks; all inlinks of a node share the node-level ratios.
+            # Step 4 (coarse): Diverge ratios / turning fractions from the destination composition of all vehicles on the inlinks; all inlinks of a node share the node-level ratios.
             if not strict:
                 for node in multi_out_nodes:
                     ni = node_name_to_idx[node.name]
@@ -2180,9 +2384,11 @@ class World:
         tree_arr : np.ndarray, shape (n_dests, n_nodes), int32
             Next-hop link index per destination and node (-1 if unreachable).
         dist_arr : np.ndarray or None
-            Shortest distances (n_dests, n_nodes). Used for duo_logit only.
+            Shortest distances (n_dests, n_nodes).
+            Used for duo_logit only.
         link_cost_arr : np.ndarray or None
-            Generalized link costs (n_links,). Used for duo_logit only.
+            Generalized link costs (n_links,).
+            Used for duo_logit only.
 
         Returns
         -------
@@ -2192,12 +2398,18 @@ class World:
             A row is all zeros when the destination is unreachable from the node (hard routing).
         """
         route_P = []
+        if s.ROUTE_CHOICE == "duo_rl":
+            cost_eff = link_cost_arr[:, None] + s._rl_pi
+            p_rl = rl_route_prob_np(cost_eff, s._duo_link_from_idx, s._duo_link_to_idx, s._rl_dest_ids,
+                                    len(s.NODES), s.LOGIT_TEMPERATURE, s.RL_N_ITER)  # (n_links, n_dests)
         for ni, oids in enumerate(s._duo_node_outlink_ids):
             if not oids:
                 route_P.append(None)
                 continue
             oids_arr = np.asarray(oids)
-            if s.ROUTE_CHOICE == "duo_logit":
+            if s.ROUTE_CHOICE == "duo_rl":
+                P = p_rl[oids_arr, :].T
+            elif s.ROUTE_CHOICE == "duo_logit":
                 costs = link_cost_arr[oids_arr][None, :] + dist_arr[:, s._duo_link_to_idx[oids_arr]]
                 costs = costs - costs.min(axis=1, keepdims=True)
                 weights = np.exp(-costs / s.LOGIT_TEMPERATURE)

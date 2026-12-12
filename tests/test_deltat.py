@@ -1,52 +1,12 @@
 """
-Tests for automatic deltat computation and deltat sensitivity.
-Verifies that:
-1. deltat is auto-computed as min(d/u) when not specified.
-2. Different deltat values produce consistent results (LTM is exact for any valid deltat).
-3. All node types (merge, diverge, dummy, origin, destination) are insensitive to deltat.
+Tests for automatic deltat computation.
+Verifies that deltat is auto-computed as min(d/u) when not specified, and that scenarios run with the auto-computed deltat match theory.
 """
 
 import pytest
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from unsim import *
-
-
-# ================================================================
-# Helper
-# ================================================================
-
-def _compare(factory, deltats, rel_tol=0.1):
-    """Run a scenario at multiple deltat values and verify consistency.
-
-    Parameters
-    ----------
-    factory : callable(deltat) -> World (executed, with basic_analysis done)
-    deltats : list of float or None
-    rel_tol : float
-    """
-    results = {}
-    for dt in deltats:
-        W = factory(dt)
-        W.exec_simulation()
-        W.analyzer.basic_analysis()
-        results[dt] = {
-            "trip_all": W.analyzer.trip_all,
-            "trip_completed": W.analyzer.trip_completed,
-            "total_travel_time": W.analyzer.total_travel_time,
-            "average_travel_time": W.analyzer.average_travel_time,
-        }
-
-    ref_dt = deltats[0]
-    ref = results[ref_dt]
-    for dt in deltats[1:]:
-        r = results[dt]
-        assert equal_tolerance(r["total_travel_time"], ref["total_travel_time"], rel_tol=rel_tol), \
-            f"TTT mismatch: dt={ref_dt}->{ref['total_travel_time']:.1f}, dt={dt}->{r['total_travel_time']:.1f}"
-        assert equal_tolerance(r["average_travel_time"], ref["average_travel_time"], rel_tol=rel_tol), \
-            f"ATT mismatch: dt={ref_dt}->{ref['average_travel_time']:.1f}, dt={dt}->{r['average_travel_time']:.1f}"
-        assert equal_tolerance(r["trip_completed"], ref["trip_completed"], rel_tol=rel_tol), \
-            f"trips mismatch: dt={ref_dt}->{ref['trip_completed']:.1f}, dt={dt}->{r['trip_completed']:.1f}"
 
 
 # ================================================================

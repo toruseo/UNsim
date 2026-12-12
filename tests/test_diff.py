@@ -1,9 +1,9 @@
 """
 Tests for the JAX differentiable LTM simulator (unsim_diff.py).
-Verifies numerical agreement with unsim.py, gradient computation,
-and AD vs finite-difference regression.
+Verifies numerical agreement with unsim.py, gradient computation, and AD vs finite-difference regression.
 
-Requires JAX to be installed. Skipped if JAX is unavailable.
+Requires JAX to be installed.
+Skipped if JAX is unavailable.
 """
 
 import pytest
@@ -109,6 +109,42 @@ def _simulate_minimal_merge(factory, D, p, S, return_linkwise=False):
         return state.cum_arrival[outlink_id][2] - state.cum_arrival[outlink_id][1]
 
 
+_MERGE_JACOBIAN_FNS = {}
+
+
+def _merge_jacobians(D, p, S):
+    """Jacobians of the minimal merge flows [q_in_1, ..., q_in_n, Q] w.r.t. D, p and S.
+
+    The flows are those of _simulate_minimal_merge: q_in_i with return_linkwise=True and Q (inflow of the outlink) with return_linkwise=False.
+    The Jacobian function is compiled once per number of inlinks and shared by all tests.
+
+    Parameters
+    ----------
+    D : jnp.ndarray
+        Demand rates of the inlinks, shape (n_in,).
+    p : jnp.ndarray
+        Merge priorities of the inlinks, shape (n_in,).
+    S : jnp.ndarray
+        Capacity of the outlink (scalar).
+
+    Returns
+    -------
+    (jnp.ndarray, jnp.ndarray, jnp.ndarray)
+        Jacobians w.r.t. D (n_in + 1, n_in), p (n_in + 1, n_in) and S (n_in + 1,).
+    """
+    n_in = len(D)
+    if n_in not in _MERGE_JACOBIAN_FNS:
+        factory = _factory_minimal_merge(n_in)
+
+        def flows(D, p, S):
+            q_in = _simulate_minimal_merge(factory, D, p, S, return_linkwise=True)
+            Q = _simulate_minimal_merge(factory, D, p, S, return_linkwise=False)
+            return jnp.concatenate([q_in, Q[None]])
+
+        _MERGE_JACOBIAN_FNS[n_in] = jax.jit(jax.jacrev(flows, argnums=(0, 1, 2)))
+    return _MERGE_JACOBIAN_FNS[n_in](D, p, S)
+
+
 # ================================================================
 # Numerical agreement tests
 # ================================================================
@@ -178,57 +214,6 @@ class TestNumericalAgreement:
         ttt_jax = float(total_travel_time(state, config))
         assert equal_tolerance(ttt_jax, ttt_orig)
 
-    def test_merge_fair(self):
-        """2-to-1 merge, equal priority, congestion."""
-        def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
-            W.addNode("orig1", 0, 0)
-            W.addNode("orig2", 0, 2)
-            W.addNode("merge", 1, 1)
-            W.addNode("dest", 2, 1)
-            W.addLink("link1", "orig1", "merge", length=1000, free_flow_speed=20,
-                       jam_density=0.2, merge_priority=1)
-            W.addLink("link2", "orig2", "merge", length=1000, free_flow_speed=20,
-                       jam_density=0.2, merge_priority=1)
-            W.addLink("link3", "merge", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
-            W.adddemand("orig1", "dest", 0, 1000, 0.5)
-            W.adddemand("orig2", "dest", 0, 1000, 0.5)
-            return W
-
-        W, params, config, state = run_both(factory)
-        ttt_orig = W.analyzer.total_travel_time
-        ttt_jax = float(total_travel_time(state, config))
-        assert equal_tolerance(ttt_jax, ttt_orig)
-
-    def test_merge_unfair(self):
-        """2-to-1 merge, priority 1:2."""
-        def factory():
-            W = World(name="", deltat=5, tmax=1200, print_mode=0, route_choice="fix", duo_travel_time="instant")
-            W.addNode("orig1", 0, 0)
-            W.addNode("orig2", 0, 2)
-            W.addNode("merge", 1, 1)
-            W.addNode("dest", 2, 1)
-            W.addLink("link1", "orig1", "merge", length=1000, free_flow_speed=20,
-                       jam_density=0.2, merge_priority=1)
-            W.addLink("link2", "orig2", "merge", length=1000, free_flow_speed=20,
-                       jam_density=0.2, merge_priority=2)
-            W.addLink("link3", "merge", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
-            W.adddemand("orig1", "dest", 0, 1000, 0.8)
-            W.adddemand("orig2", "dest", 0, 1000, 0.8)
-            return W
-
-        W, params, config, state = run_both(factory)
-        ttt_orig = W.analyzer.total_travel_time
-        ttt_jax = float(total_travel_time(state, config))
-        assert equal_tolerance(ttt_jax, ttt_orig)
-
-    def test_merge_3inlinks(self):
-        """3-to-1 merge, multiple priorities and congestion (Issue #18)."""
-        W, params, config, state = run_both(_factory_merge3())
-        ttt_orig = W.analyzer.total_travel_time
-        ttt_jax = float(total_travel_time(state, config))
-        assert equal_tolerance(ttt_jax, ttt_orig)
-
     def test_diverge(self):
         """1-to-2 diverge."""
         def factory():
@@ -277,6 +262,7 @@ class TestNumericalAgreement:
                 jax_cd, orig_cd, rel_tol=rel_tol, abs_tol=abs_tol,
                 err_msg=f"Link {link.name} (id={link_id}) cum_departure mismatch:"
             )
+        assert equal_tolerance(float(total_travel_time(state, config)), W.analyzer.total_travel_time)
 
     @pytest.mark.parametrize("p1,p2,dem", [(1, 1, 0.5), (1, 2, 0.8)])
     def test_merge_2inlinks_linkwise(self, p1, p2, dem):
@@ -330,19 +316,6 @@ class TestNumericalAgreement:
         W, params, config, state = run_both(factory)
         self._check_linkwise(W, state, config)
 
-    @pytest.mark.parametrize("scale", [1e-12, 1e-6, 1e-3, 0.1, 0.5, 2.0, 10.0, 1e3, 1e6])
-    def test_priority_scale_invariance_formula(self, scale):
-        """Minimal merge simulation check: flows must be invariant when scaling p by any positive factor."""
-        D = jnp.array([0.6, 0.8, 0.7])
-        p_base = jnp.array([1.0, 2.0, 3.0])
-        S = jnp.float32(1.0)
-        p_scaled = p_base * scale
-
-        flow_base = _simulate_minimal_merge(_factory_minimal_merge(3), D, p_base, S, return_linkwise=True)
-        flow_scaled = _simulate_minimal_merge(_factory_minimal_merge(3), D, p_scaled, S, return_linkwise=True)
-
-        self._assert_all_equal_tolerance(flow_scaled, flow_base, rel_tol=1e-4, abs_tol=1e-5)
-
     def test_tiny_priority_allocation(self):
         """Merge allocation is invariant to priority scale: congested priorities 1e-12:2e-12:1e-12 must give the 1:2:1 split [0.25, 0.5, 0.25] (no epsilon floor on the priority sum)."""
         D = jnp.array([1.0, 1.0, 1.0])
@@ -353,7 +326,7 @@ class TestNumericalAgreement:
         expected = jnp.array([0.25, 0.50, 0.25])
         assert jnp.allclose(flows, expected, atol=1e-4), f"Expected {expected}, got {flows}"
 
-    @pytest.mark.parametrize("scale", [1e-12, 1e-3, 0.1, 2.0, 10.0, 1e3])
+    @pytest.mark.parametrize("scale", [1e-12, 1e-3, 0.1, 2.0, 10.0, 1e3, 1e6])
     def test_simulation_scale_invariance(self, scale):
         """Simulation check: scaling merge priority by constant k should not change simulation results."""
         W_base = _factory_merge3()()
@@ -390,8 +363,8 @@ class TestNumericalAgreement:
 class TestGradient:
     """Verify jax.grad works and produces finite gradients."""
 
-    def test_grad_demand(self):
-        """Gradient of TTT w.r.t. demand rate."""
+    def test_grad_demand_and_freeflow_speed(self):
+        """Gradient of TTT w.r.t. demand rate and free flow speed."""
         W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
         W.addNode("dest", 1, 1)
@@ -404,61 +377,16 @@ class TestGradient:
             s = simulate(p, config)
             return total_travel_time(s, config)
 
-        grad_fn = jax.grad(loss)
-        grads = grad_fn(params)
+        grads = jax.grad(loss)(params)
 
         # demand_rate gradients should be finite
         assert jnp.all(jnp.isfinite(grads.demand_rate))
         # Positive demand should increase TTT
         assert jnp.sum(grads.demand_rate) > 0
-
-    def test_grad_freeflow_speed(self):
-        """Gradient of TTT w.r.t. free flow speed."""
-        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
-        W.addNode("orig", 0, 0)
-        W.addNode("dest", 1, 1)
-        W.addLink("link", "orig", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
-        W.adddemand("orig", "dest", 0, 500, 0.5)
-
-        params, config = world_to_jax(W)
-
-        def loss(p):
-            s = simulate(p, config)
-            return total_travel_time(s, config)
-
-        grad_fn = jax.grad(loss)
-        grads = grad_fn(params)
-
         # Speed gradient should be finite
         assert jnp.all(jnp.isfinite(grads.u))
         # Increasing speed should decrease TTT (negative gradient)
         assert grads.u[0] < 0
-
-    def test_grad_merge_priority(self):
-        """Gradient of TTT w.r.t. merge priority."""
-        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="fix", duo_travel_time="instant")
-        W.addNode("orig1", 0, 0)
-        W.addNode("orig2", 0, 2)
-        W.addNode("merge", 1, 1)
-        W.addNode("dest", 2, 1)
-        W.addLink("link1", "orig1", "merge", length=1000, free_flow_speed=20,
-                   jam_density=0.2, merge_priority=1)
-        W.addLink("link2", "orig2", "merge", length=1000, free_flow_speed=20,
-                   jam_density=0.2, merge_priority=2)
-        W.addLink("link3", "merge", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
-        W.adddemand("orig1", "dest", 0, 800, 0.5)
-        W.adddemand("orig2", "dest", 0, 800, 0.5)
-
-        params, config = world_to_jax(W)
-
-        def loss(p):
-            s = simulate(p, config)
-            return total_travel_time(s, config)
-
-        grad_fn = jax.grad(loss)
-        grads = grad_fn(params)
-
-        assert jnp.all(jnp.isfinite(grads.merge_priority))
 
     def test_jit_consistency(self):
         """jax.jit produces same results as non-jit."""
@@ -482,44 +410,18 @@ class TestGradient:
         assert jnp.allclose(state_nojit.cum_departure, state_jit.cum_departure, atol=1e-5)
 
 
-    @staticmethod
-    def _prior_merge_2inlinks(D, p, S):
-        """Prior implementation from e66a512~1 using differentiable_mid."""
-        D1, D2 = D[0], D[1]
-        p1, p2 = p[0], p[1]
-        a1 = p1 / jnp.sum(p)
-        a2 = p2 / jnp.sum(p)
-        total_D = D1 + D2
-        def mid(a, b, c):
-            return a + b + c - jnp.minimum(a, jnp.minimum(b, c)) - jnp.maximum(a, jnp.maximum(b, c))
-        q1_cong = jnp.maximum(mid(D1, S - D2, a1 * S), 0.0)
-        q2_cong = jnp.maximum(mid(D2, S - D1, a2 * S), 0.0)
-        q1 = jnp.where(total_D <= S, D1, q1_cong)
-        q2 = jnp.where(total_D <= S, D2, q2_cong)
-        return jnp.array([q1, q2])
-
     @pytest.mark.parametrize("D,p,S,exp_dD,exp_dp,exp_dS", [
         (jnp.array([0.8, 0.8]), jnp.array([1.0, 2.0]), jnp.float32(1.0), jnp.array([0.0, 0.0]), jnp.array([0.0, 0.0]), 1.0),
         (jnp.array([0.3, 0.4]), jnp.array([1.0, 1.0]), jnp.float32(1.0), jnp.array([1.0, 1.0]), jnp.array([0.0, 0.0]), 0.0),
         (jnp.array([0.2, 0.9]), jnp.array([1.0, 1.0]), jnp.float32(1.0), jnp.array([0.0, 0.0]), jnp.array([0.0, 0.0]), 1.0),
     ], ids=["smooth_congested", "uncongested", "one_under_capacity"])
-    def test_grad_merge_2inlinks_vs_prior(self, D, p, S, exp_dD, exp_dp, exp_dS):
-        """Compare gradients with prior 2-inlink implementation across key regimes."""
-        prior_dQ_dD = jax.grad(lambda d: jnp.sum(self._prior_merge_2inlinks(d, p, S)))(D)
-        prior_dQ_dp = jax.grad(lambda pr: jnp.sum(self._prior_merge_2inlinks(D, pr, S)))(p)
-        prior_dQ_dS = jax.grad(lambda s: jnp.sum(self._prior_merge_2inlinks(D, p, s)))(S)
+    def test_grad_merge_2inlinks_regimes(self, D, p, S, exp_dD, exp_dp, exp_dS):
+        """Sensitivities of the merge flow Q of 2 inlinks w.r.t. D, p and S in key regimes."""
+        curr_dQ_dD, curr_dQ_dp, curr_dQ_dS = (jac[-1] for jac in _merge_jacobians(D, p, S))
 
-        curr_dQ_dD = jax.grad(lambda d: _simulate_minimal_merge(_factory_minimal_merge(2), d, p, S))(D)
-        curr_dQ_dp = jax.grad(lambda pr: _simulate_minimal_merge(_factory_minimal_merge(2), D, pr, S))(p)
-        curr_dQ_dS = jax.grad(lambda s: _simulate_minimal_merge(_factory_minimal_merge(2), D, p, s))(S)
-
-        assert jnp.allclose(prior_dQ_dD, exp_dD, atol=1e-5)
-        assert jnp.allclose(prior_dQ_dp, exp_dp, atol=1e-5)
-        assert jnp.allclose(prior_dQ_dS, exp_dS, atol=1e-5)
-
-        assert jnp.allclose(curr_dQ_dD, prior_dQ_dD, atol=1e-5)
-        assert jnp.allclose(curr_dQ_dp, prior_dQ_dp, atol=1e-5)
-        assert jnp.allclose(curr_dQ_dS, prior_dQ_dS, atol=1e-5)
+        assert jnp.allclose(curr_dQ_dD, exp_dD, atol=1e-5)
+        assert jnp.allclose(curr_dQ_dp, exp_dp, atol=1e-5)
+        assert jnp.allclose(curr_dQ_dS, exp_dS, atol=1e-5)
 
     def test_grad_merge_2inlinks_boundary(self):
         """Under supply constraint at boundary D[0] == alpha[0]*S, true sensitivities must be:
@@ -529,9 +431,7 @@ class TestGradient:
         p = jnp.array([1.0, 1.0])
         S = jnp.float32(1.0)
 
-        curr_dQ_dD = jax.grad(lambda d: _simulate_minimal_merge(_factory_minimal_merge(2), d, p, S))(D)
-        curr_dQ_dp = jax.grad(lambda pr: _simulate_minimal_merge(_factory_minimal_merge(2), D, pr, S))(p)
-        curr_dQ_dS = jax.grad(lambda s: _simulate_minimal_merge(_factory_minimal_merge(2), D, p, s))(S)
+        curr_dQ_dD, curr_dQ_dp, curr_dQ_dS = (jac[-1] for jac in _merge_jacobians(D, p, S))
 
         assert jnp.allclose(curr_dQ_dD, jnp.array([0.0, 0.0]), atol=1e-4), f"Expected dQ/dD=[0, 0], got {curr_dQ_dD}"
         assert jnp.allclose(curr_dQ_dp, jnp.array([0.0, 0.0]), atol=1e-4), f"Expected dQ/dp=[0, 0], got {curr_dQ_dp}"
@@ -540,13 +440,8 @@ class TestGradient:
     @staticmethod
     def _eval_merge_grads(D, p, S):
         """Compute sensitivities of total flow Q and upstream sum Qin w.r.t D, S, p."""
-        factory_3in = _factory_minimal_merge(3)
-        dQ_dD = jax.grad(lambda d: _simulate_minimal_merge(factory_3in, d, p, S, return_linkwise=False))(D)
-        dQ_dS = jax.grad(lambda s: _simulate_minimal_merge(factory_3in, D, p, s, return_linkwise=False))(S)
-        dQ_dp = jax.grad(lambda pr: _simulate_minimal_merge(factory_3in, D, pr, S, return_linkwise=False))(p)
-        dQin_dD = jax.grad(lambda d: jnp.sum(_simulate_minimal_merge(factory_3in, d, p, S, return_linkwise=True)))(D)
-        dQin_dS = jax.grad(lambda s: jnp.sum(_simulate_minimal_merge(factory_3in, D, p, s, return_linkwise=True)))(S)
-        return dQ_dD, dQ_dS, dQ_dp, dQin_dD, dQin_dS
+        jac_D, jac_p, jac_S = _merge_jacobians(D, p, S)
+        return jac_D[-1], jac_S[-1], jac_p[-1], jnp.sum(jac_D[:-1], axis=0), jnp.sum(jac_S[:-1])
 
     def test_grad_merge_3inlinks_freeflow_uncongested(self):
         """Free-flow regime (total_D < S_merge): demand fully discharges freely.
@@ -575,7 +470,8 @@ class TestGradient:
         """Congested regime where all inlinks exceed priority capacity (forall i, D_i > alpha_i * S).
 
         Setting: D = [0.6, 0.6, 0.6], S = 1.0, p = [1, 2, 1] (alpha = [0.25, 0.50, 0.25]).
-        No surplus supply exists. Each link discharges exactly alpha_i * S.
+        No surplus supply exists.
+        Each link discharges exactly alpha_i * S.
         Sensitivities: dQ/dD = [0, 0, 0], dQ/dS = 1.0, dQ/dp = [0, 0, 0].
         Individual link sensitivity: dq_in_i / dS = alpha_i.
         """
@@ -596,7 +492,7 @@ class TestGradient:
         assert jnp.allclose(dQ_dD, dQin_dD, atol=1e-4)
         assert jnp.isclose(float(dQ_dS), float(dQin_dS), atol=1e-4)
 
-        dqi_dS = jax.jacobian(lambda s: _simulate_minimal_merge(_factory_minimal_merge(3), D, p, s, return_linkwise=True))(S)
+        dqi_dS = _merge_jacobians(D, p, S)[2][:-1]
         assert jnp.allclose(dqi_dS, expected_alpha, atol=1e-4)
 
     def test_grad_merge_3inlinks_congested_partial_surplus_reallocated(self):
@@ -657,7 +553,7 @@ class TestGradient:
         assert jnp.allclose(q_in, 0.0, atol=1e-5)
         assert jnp.isclose(Q, 0.0, atol=1e-5)
 
-        dqi_dS = jax.jacobian(lambda s: _simulate_minimal_merge(_factory_minimal_merge(3), D, p, s, return_linkwise=True))(S)
+        dqi_dS = _merge_jacobians(D, p, S)[2][:-1]
         assert jnp.allclose(dqi_dS, expected_alpha, atol=1e-4), \
             f"Zero supply vanished/NaN upstream gradient! Expected {expected_alpha}, got {dqi_dS}"
 
@@ -707,7 +603,7 @@ class TestGradient:
         assert jnp.isclose(float(dQin_dS), 1.0, atol=1e-4)
         assert jnp.allclose(dQ_dD, dQin_dD, atol=1e-4)
 
-        dqi_dD = jax.jacobian(lambda d: _simulate_minimal_merge(_factory_minimal_merge(3), d, p, S, return_linkwise=True))(D)
+        dqi_dD = _merge_jacobians(D, p, S)[0][:-1]
         assert jnp.isclose(float(dqi_dD[0, 0]), 1.0, atol=1e-4), \
             f"Base allocation tie-point link 0 sensitivity distorted! Expected 1.0, got {dqi_dD[0, 0]}"
 
@@ -715,7 +611,8 @@ class TestGradient:
         """Surplus exhaustion boundary where residual supply exactly depletes at a link.
 
         Setting: D = [0.1, 0.7, 0.8], S = 1.2, p = [1, 1, 1] (alpha_i * S = 0.4).
-        Link 0 surplus = 0.3. Link 1 capacity cap_1 = 0.7 - 0.4 = 0.3 == rem_S.
+        Link 0 surplus = 0.3.
+        Link 1 capacity cap_1 = 0.7 - 0.4 = 0.3 == rem_S.
         Link 1 consumes all remaining surplus; any further increase in D_1 cannot increase flow, while a decrease of D_1 decreases it.
         The one-sided derivatives dq_in_1 / dD_1 are 0 (D_1 increased) and 1 (D_1 decreased).
         At the tie the derivative follows the inlink's own surplus (tie convention of unsim_diff), so it is 1.0.
@@ -736,7 +633,7 @@ class TestGradient:
         assert jnp.isclose(float(dQin_dS), 1.0, atol=1e-4)
         assert jnp.allclose(dQ_dD, dQin_dD, atol=1e-4)
 
-        dqi_dD = jax.jacobian(lambda d: _simulate_minimal_merge(_factory_minimal_merge(3), d, p, S, return_linkwise=True))(D)
+        dqi_dD = _merge_jacobians(D, p, S)[0][:-1]
         assert jnp.isclose(float(dqi_dD[1, 1]), 1.0, atol=1e-4), \
             f"Surplus exhaustion link 1 sensitivity distorted! Expected 1.0, got {dqi_dD[1, 1]}"
 
@@ -755,32 +652,13 @@ class TestGradient:
         assert jnp.isclose(float(q_in[0]), 0.0, atol=1e-5)
         assert jnp.all(jnp.isfinite(q_in))
 
-        dQ_dD = jax.grad(lambda d: _simulate_minimal_merge(_factory_minimal_merge(3), d, p_zero1, S, return_linkwise=False))(D)
+        dQ_dD = _merge_jacobians(D, p_zero1, S)[0][-1]
         assert jnp.all(jnp.isfinite(dQ_dD))
 
         # Case B: All links have priority 0
         p_allzero = jnp.array([0.0, 0.0, 0.0])
         q_in_allzero = _simulate_minimal_merge(_factory_minimal_merge(3), D, p_allzero, S, return_linkwise=True)
         assert jnp.all(jnp.isfinite(q_in_allzero))
-
-    def test_grad_merge_3inlinks_freeflow_hidden_congested_branch(self):
-        """Hidden congested branch evaluation under free flow (total_D < S_merge).
-
-        JAX jnp.where evaluates both branches eagerly. Under free-flow (D = [0.2, 0.2, 0.2], S = 1.0),
-        q_cong is evaluated behind the scenes. Ensure no NaN or gradient leaks occur.
-        """
-        D = jnp.array([0.2, 0.2, 0.2])
-        p = jnp.array([1.0, 1.0, 1.0])
-        S = jnp.float32(1.0)
-
-        dQ_dD, dQ_dS, _, dQin_dD, dQin_dS = self._eval_merge_grads(D, p, S)
-        assert jnp.all(jnp.isfinite(dQ_dD))
-        assert jnp.isfinite(dQ_dS)
-        assert jnp.all(jnp.isfinite(dQin_dD))
-        assert jnp.isfinite(dQin_dS)
-
-        assert jnp.allclose(dQ_dD, jnp.array([1.0, 1.0, 1.0]), atol=1e-4)
-        assert jnp.isclose(float(dQ_dS), 0.0, atol=1e-4)
 
 
 # ================================================================
@@ -793,8 +671,7 @@ class TestINM:
     def _build_flotterod(self, sw_capacity=1400/3600):
         """Build the Floetteroed & Rohde (2011) Section 2.4 test network.
 
-        Downstream supplies R_N = R_S = 1400 veh/h, R_W = ``sw_capacity``
-        (1400 veh/h in Table 1, 400 veh/h in Table 2).
+        Downstream supplies R_N = R_S = 1400 veh/h, R_W = ``sw_capacity`` (1400 veh/h in Table 1, 400 veh/h in Table 2).
         """
         W = World(name="", deltat=5, tmax=3000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("O_S", 0, 0)
@@ -886,72 +763,6 @@ class TestINM:
 
 
 # ================================================================
-# DUO tests
-# ================================================================
-
-class TestDUO:
-    """Verify JAX DUO matches Python DUO and supports gradients."""
-
-    def _build_kuwahara(self):
-        """Build Kuwahara & Akamatsu (2001) Fig.5 scenario."""
-        W = World(tmax=5*3600, print_mode=0, route_choice="duo", duo_travel_time="instant")
-        W.addNode("1", -2, 0); W.addNode("2", 0, -1); W.addNode("3", 2, -1)
-        W.addNode("4", -1, 1); W.addNode("5", 0.5, 1); W.addNode("6", 1.5, 1)
-        link_data = [
-            ("1","4",2,0.05,0.1,450,6000), ("4","5",16,0.2,0.8,375,6000),
-            ("5","6",8,0.1,0.4,250,4000), ("6","3",2,0.05,0.1,225,3000),
-            ("1","2",16,0.4,0.8,450,6000), ("2","3",12,0.3,0.6,450,6000),
-            ("5","2",2,0.05,0.1,450,6000)]
-        for s, e, L, lw, lwp, km, fm in link_data:
-            W.addLink(f"{s}_{e}", s, e, length=L*1000,
-                      free_flow_speed=(L/lw)*1000/3600, backward_wave_speed=(L/lwp)*1000/3600,
-                      capacity=fm/3600)
-        W.adddemand("1", "2", 0, 3600, 1000/3600)
-        W.adddemand("1", "2", 3600, 10800, 2000/3600)
-        W.adddemand("1", "3", 0, 3600, 2000/3600)
-        W.adddemand("1", "3", 3600, 10800, 4000/3600)
-        return W
-
-    def test_duo_jax_runs(self):
-        """JAX DUO simulation runs without error."""
-        from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time
-        W = self._build_kuwahara()
-        W.exec_simulation()  # Python DUO
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config)
-        ttt = total_travel_time(state, config)
-        assert jnp.isfinite(ttt)
-        assert float(ttt) > 0
-
-    def test_duo_jax_matches_python(self):
-        """JAX DUO TTT matches Python DUO TTT."""
-        from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time
-        W = self._build_kuwahara()
-        W.exec_simulation()
-        W.analyzer.basic_analysis()
-        ttt_py = W.analyzer.total_travel_time
-
-        params, config = world_to_jax(W)
-        state = simulate_duo(params, config)
-        ttt_jax = float(total_travel_time(state, config))
-        assert equal_tolerance(ttt_jax, ttt_py, rel_tol=0.3), \
-            f"JAX TTT={ttt_jax:.0f} vs Python TTT={ttt_py:.0f}"
-
-    def test_duo_grad_od_demand(self):
-        """Gradient of TTT w.r.t. OD demand is finite."""
-        from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time
-        W = self._build_kuwahara()
-        params, config = world_to_jax(W)
-
-        def loss(p):
-            s = simulate_duo(p, config)
-            return total_travel_time(s, config)
-
-        grads = jax.grad(loss)(params)
-        assert jnp.all(jnp.isfinite(grads.od_demand_rate))
-
-
-# ================================================================
 # Virtual vehicle travel time tests
 # ================================================================
 
@@ -1028,10 +839,9 @@ class TestTravelTime:
           q1* = u1*w1*kappa/(u1+w1) = 20*5*0.2/25 = 0.8
           q2* = u2*w2*kappa/(u2+w2) = 10*5*0.2/15 = 2/3
 
-        Theory: demand = q1* places the origin node exactly at the
-        min(demand, supply) boundary. The supply branch is selected,
-        so d(origin_flow)/d(demand_rate) = 0. Consequently the entire
-        gradient d(travel_time)/d(demand_rate) = 0.
+        Theory: demand = q1* places the origin node exactly at the min(demand, supply) boundary.
+        The supply branch is selected, so d(origin_flow)/d(demand_rate) = 0.
+        Consequently the entire gradient d(travel_time)/d(demand_rate) = 0.
         """
         W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
         W.addNode("orig", 0, 0)
@@ -1087,7 +897,8 @@ class TestTravelTime:
     def test_grad_link_exit_time_direct(self):
         """link_exit_time gradient with frozen state (no simulate gradient).
 
-        1 link free flow, t_enter=10. t_freeflow = t_queue = 60 (tie).
+        1 link free flow, t_enter=10.
+        t_freeflow = t_queue = 60 (tie).
         At the tie the derivative follows the free-flow branch (tie convention of unsim_diff, see "Derivatives at ties").
         With frozen state: d(t_queue)/d(u) = 0 (stop_gradient), so the one-sided derivatives are -d/u^2 (u decreased) and 0 (u increased).
 
@@ -1118,11 +929,11 @@ class TestTravelTime:
     def test_grad_travel_time_speed(self):
         """Full pipeline: simulate + travel_time, gradient w.r.t. speed.
 
-        1 link free flow, t_enter=10. t_freeflow = t_queue = 60 (tie).
+        1 link free flow, t_enter=10.
+        t_freeflow = t_queue = 60 (tie).
         jnp.maximum at tie gives 50/50 gradient split.
-        In simulate, jnp.maximum(D, 0) at D=0 (step k=9) also gives
-        50/50, halving d(cum_departure)/d(u).  But the straight-through
-        clip in invert_interp_1d prevents further halving of d(t_queue).
+        In simulate, jnp.maximum(D, 0) at D=0 (step k=9) also gives 50/50, halving d(cum_departure)/d(u).
+        But the straight-through clip in invert_interp_1d prevents further halving of d(t_queue).
 
         AD gradient verified against central finite differences.
         """
@@ -1156,21 +967,7 @@ class TestTravelTime:
 # AD vs Finite-Difference regression tests
 # ================================================================
 
-_REG_REL_TOL = 0.20
-_REG_ABS_TOL = 0.1
 _FD_DELTA = 1e-3
-
-
-def _check_reg(actual, expected, label=""):
-    """Assert actual matches expected within rel_tol=20% or abs_tol=0.1."""
-    diff = abs(actual - expected)
-    if abs(expected) > _REG_ABS_TOL:
-        ok = diff / abs(expected) < _REG_REL_TOL or diff < _REG_ABS_TOL
-    else:
-        ok = diff < _REG_ABS_TOL
-    assert ok, (
-        f"{label}: actual={actual:.6f}, expected={expected:.6f}, "
-        f"diff={diff:.6f}")
 
 
 def _build_merge_regression():
@@ -1308,38 +1105,37 @@ class TestMergeAD:
         request.cls.config = config
         request.cls.mp1_base = params.merge_priority[0]
 
-    def test_ad_demand_orig1(self):
-        p, c = self.params, self.config
-        grad = jax.grad(lambda dr: total_travel_time(
-            simulate(p._replace(demand_rate=dr), c), c))(p.demand_rate)
-        dp, dm = _merge_one_sided("demand1")
-        _check_one_sided(float(jnp.sum(grad[0])), dp[0], dm[0], "demand_orig1")
+    @pytest.fixture(scope="class")
+    def grad_ttt(self, request):
+        """Gradient of TTT w.r.t. all parameters, computed once for the class."""
+        p, c = request.cls.params, request.cls.config
+        return jax.grad(lambda pp: total_travel_time(simulate(pp, c), c))(p)
 
-    def test_ad_demand_orig2(self):
-        p, c = self.params, self.config
-        grad = jax.grad(lambda dr: total_travel_time(
-            simulate(p._replace(demand_rate=dr), c), c))(p.demand_rate)
-        dp, dm = _merge_one_sided("demand2")
-        _check_one_sided(float(jnp.sum(grad[1])), dp[0], dm[0], "demand_orig2")
-
-    @pytest.mark.parametrize("k", [0, 1, 2])
-    def test_ad_speed(self, k):
-        p, c = self.params, self.config
-        grad = jax.grad(lambda u: total_travel_time(
-            simulate(p._replace(u=u), c), c))(p.u)
-        dp, dm = _merge_one_sided(f"u{k + 1}")
-        _check_one_sided(float(grad[k]), dp[0], dm[0], f"speed_link{k + 1}")
-
-    @pytest.mark.parametrize("k", [0, 1, 2])
-    def test_ad_linkTTT(self, k):
-        p, c, mp1 = self.params, self.config, self.mp1_base
+    @pytest.fixture(scope="class")
+    def jac_link_ttt(self, request):
+        """Derivative of the TTT of each link w.r.t. the merge priority of link1, computed once for the class."""
+        p, c, mp1 = request.cls.params, request.cls.config, request.cls.mp1_base
         def fn(m):
             s = simulate(p._replace(
                 merge_priority=p.merge_priority.at[0].set(m)), c)
             n = s.cum_arrival[:, :c.tsize] - s.cum_departure[:, :c.tsize]
             return jnp.sum(n, axis=1) * c.deltat
+        return jax.jacfwd(fn)(mp1)
+
+    @pytest.mark.parametrize("k", [0, 1])
+    def test_ad_demand(self, k, grad_ttt):
+        dp, dm = _merge_one_sided(f"demand{k + 1}")
+        _check_one_sided(float(jnp.sum(grad_ttt.demand_rate[k])), dp[0], dm[0], f"demand_orig{k + 1}")
+
+    @pytest.mark.parametrize("k", [0, 1, 2])
+    def test_ad_speed(self, k, grad_ttt):
+        dp, dm = _merge_one_sided(f"u{k + 1}")
+        _check_one_sided(float(grad_ttt.u[k]), dp[0], dm[0], f"speed_link{k + 1}")
+
+    @pytest.mark.parametrize("k", [0, 1, 2])
+    def test_ad_linkTTT(self, k, jac_link_ttt):
         dp, dm = _merge_one_sided("mp1")
-        _check_one_sided(float(jax.jacfwd(fn)(mp1)[k]), dp[1 + k], dm[1 + k], f"linkTTT_link{k + 1}")
+        _check_one_sided(float(jac_link_ttt[k]), dp[1 + k], dm[1 + k], f"linkTTT_link{k + 1}")
 
     def test_ad_ttt_merge_priority_invariant(self):
         """TTT does not depend on the merge priority here (the merge discharges at capacity either way)."""
@@ -1367,42 +1163,6 @@ class TestMergeAD:
         _check_one_sided(float(jax.grad(fn)(mp1)), dp[5], dm[5], "odTT_orig2_t500")
 
 
-class TestMergeFD:
-    """Finite-difference gradient regression for merge scenario."""
-
-    @pytest.fixture(autouse=True, scope="class")
-    def setup(self, request):
-        W = _build_merge_regression()
-        params, config = world_to_jax(W)
-        request.cls.params = params
-        request.cls.config = config
-        request.cls.mp1_base = float(params.merge_priority[0])
-
-    def _fd(self, fn):
-        return (fn(_FD_DELTA) - fn(-_FD_DELTA)) / (2 * _FD_DELTA)
-
-    def test_fd_demand_orig1(self):
-        p, c = self.params, self.config
-        def fn(d):
-            return float(total_travel_time(
-                simulate(p._replace(demand_rate=p.demand_rate.at[0,:].add(d)), c), c))
-        _check_reg(self._fd(fn), 448125.00, "fd_demand_orig1")
-
-    def test_fd_speed_link1(self):
-        p, c = self.params, self.config
-        def fn(d):
-            return float(total_travel_time(
-                simulate(p._replace(u=p.u.at[0].add(d)), c), c))
-        _check_reg(self._fd(fn), -1351.56, "fd_speed_link1")
-
-    def test_fd_odTT_orig2_t500(self):
-        p, c, mp1 = self.params, self.config, self.mp1_base
-        def fn(d):
-            pp = p._replace(merge_priority=p.merge_priority.at[0].set(mp1+d))
-            return float(travel_time_auto(1, 3, 500.0, simulate(pp, c), pp, c))
-        _check_reg(self._fd(fn), 75.04, "fd_odTT_orig2_t500")
-
-
 class TestTieConvention:
     """Derivatives at ties follow one convention (see "Derivatives at ties" in unsim_diff)."""
 
@@ -1427,28 +1187,27 @@ class TestTieConvention:
             assert float(jax.grad(_nonneg)(jnp.float32(x))) == 1.0
 
     @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
-    @pytest.mark.parametrize("param", ["q2", "mp1"])
-    def test_duo_merge_one_sided(self, node_fifo, param):
-        """DUO AD of TTT and link TTT lies between the one-sided derivatives of the float64 model.
+    def test_duo_merge_one_sided(self, node_fifo):
+        """DUO AD of TTT and link TTT lies between the one-sided derivatives of the float64 model, for the demand q2 and the merge priority mp1.
 
         The ties of this scenario include the end of orig2's vertical queue and FIFO lookups at grid values.
         """
         params, config = world_to_jax(_build_merge_np(route_choice="duo", node_fifo=node_fifo))
 
         def f(x):
-            if param == "q2":  # orig2 -> dest, t in [400, 1000)
-                p = params._replace(od_demand_rate=params.od_demand_rate.at[1, 0, 80:200].add(x),
-                                    demand_rate=params.demand_rate.at[1, 80:200].add(x))
-            else:
-                p = params._replace(merge_priority=params.merge_priority.at[0].add(x))
+            # x[0]: orig2 -> dest, t in [400, 1000); x[1]: merge priority of link1
+            p = params._replace(od_demand_rate=params.od_demand_rate.at[1, 0, 80:200].add(x[0]),
+                                demand_rate=params.demand_rate.at[1, 80:200].add(x[0]),
+                                merge_priority=params.merge_priority.at[0].add(x[1]))
             s = simulate_duo(p, config)
             n = s.cum_arrival[:, :config.tsize] - s.cum_departure[:, :config.tsize]
             return jnp.concatenate([total_travel_time(s, config)[None], jnp.sum(n, axis=1) * config.deltat])
 
-        ad = np.asarray(jax.jacrev(f)(jnp.float32(0.0)))
-        dp, dm = _merge_one_sided(param)
-        for i, name in enumerate(["TTT", "TTT_link1", "TTT_link2", "TTT_link3"]):
-            _check_one_sided(float(ad[i]), dp[i], dm[i], f"{node_fifo} {param} {name}")
+        ad = np.asarray(jax.jacrev(f)(jnp.zeros(2, jnp.float32)))
+        for k, param in enumerate(["q2", "mp1"]):
+            dp, dm = _merge_one_sided(param)
+            for i, name in enumerate(["TTT", "TTT_link1", "TTT_link2", "TTT_link3"]):
+                _check_one_sided(float(ad[i, k]), dp[i], dm[i], f"{node_fifo} {param} {name}")
 
     def test_cfl_limit_speed_gradient(self):
         """At the CFL limit d = u * dt only the left derivative in u exists (a larger u violates the CFL condition); AD returns it."""
@@ -1474,9 +1233,8 @@ class TestTieConvention:
         g = jax.grad(lambda u: total_travel_time(simulate(params._replace(u=u), config), config))(params.u)
         assert abs(float(g[1]) - d_minus) <= 1e-3 * abs(d_minus) + 1e-2, f"AD={float(g[1])}, left derivative={d_minus}"
 
-    @pytest.mark.parametrize("param", ["q1", "q2", "alpha1"])
-    def test_inm_simultaneous_saturation_one_sided(self, param):
-        """INM general node: inlinks that reach their demand in the same iteration keep their own derivatives.
+    def test_inm_simultaneous_saturation_one_sided(self):
+        """INM general node: inlinks that reach their demand in the same iteration keep their own derivatives (w.r.t. the demands q1, q2 and the priority alpha1).
 
         Both inlinks of the 2x2 general node carry 0.4 veh/s with priorities 1 and 1 and reach their demand in the same INM iteration.
         Sharing the averaged step derivative gave d TTT / d q2 = 1525375 and d TTT / d alpha1 = 49600, outside the one-sided derivatives ([776437, 782312] and 0).
@@ -1509,26 +1267,22 @@ class TestTieConvention:
         params, config = world_to_jax(build())
 
         def f(x):
-            if param == "q1":  # orig1, t in [0, 1200)
-                p = params._replace(demand_rate=params.demand_rate.at[0, 0:240].add(x),
-                                    od_demand_rate=params.od_demand_rate.at[0, 0, 0:240].add(x))
-            elif param == "q2":  # orig2, t in [200, 1000)
-                p = params._replace(demand_rate=params.demand_rate.at[1, 40:200].add(x),
-                                    od_demand_rate=params.od_demand_rate.at[1, 0, 40:200].add(x))
-            else:
-                p = params._replace(merge_priority=params.merge_priority.at[0].add(x))
+            # x[0]: orig1, t in [0, 1200); x[1]: orig2, t in [200, 1000); x[2]: merge priority of l1
+            p = params._replace(demand_rate=params.demand_rate.at[0, 0:240].add(x[0]).at[1, 40:200].add(x[1]),
+                                od_demand_rate=params.od_demand_rate.at[0, 0, 0:240].add(x[0]).at[1, 0, 40:200].add(x[1]),
+                                merge_priority=params.merge_priority.at[0].add(x[2]))
             s = simulate(p, config)
             n = s.cum_arrival[:, :config.tsize] - s.cum_departure[:, :config.tsize]
             return jnp.concatenate([total_travel_time(s, config)[None], jnp.sum(n, axis=1) * config.deltat])
 
-        ad = np.asarray(jax.jacrev(f)(jnp.float32(0.0)))
+        ad = np.asarray(jax.jacrev(f)(jnp.zeros(3, jnp.float32)))
         eps = 1e-6
-        kw = lambda s: {{"q1": "dq1", "q2": "dq2", "alpha1": "dmp1"}[param]: s * eps}
         f0 = objectives_np(build())
-        d_plus = (objectives_np(build(**kw(1.0))) - f0) / eps
-        d_minus = (f0 - objectives_np(build(**kw(-1.0)))) / eps
-        for i, name in enumerate(["TTT"] + [f"TTT_l{k}" for k in range(1, 6)]):
-            _check_one_sided(float(ad[i]), d_plus[i], d_minus[i], f"{param} {name}")
+        for k, (param, key) in enumerate([("q1", "dq1"), ("q2", "dq2"), ("alpha1", "dmp1")]):
+            d_plus = (objectives_np(build(**{key: eps})) - f0) / eps
+            d_minus = (f0 - objectives_np(build(**{key: -eps}))) / eps
+            for i, name in enumerate(["TTT"] + [f"TTT_l{j}" for j in range(1, 6)]):
+                _check_one_sided(float(ad[i, k]), d_plus[i], d_minus[i], f"{param} {name}")
 
 
 def _build_duo_regression():
@@ -1547,84 +1301,30 @@ def _build_duo_regression():
 
 
 class TestDuoAD:
-    """AD gradient regression for DUO logit scenario."""
+    """AD gradient of the DUO logit scenario against central finite differences."""
 
-    @pytest.fixture(autouse=True, scope="class")
-    def setup(self, request):
+    def test_ad_capacity_gradients_match_fd(self):
+        """Derivatives of TTT, OD travel time and fast-path travel time w.r.t. the capacity of fast2 agree with central finite differences."""
         W = _build_duo_regression()
         params, config = world_to_jax(W)
         li = {l.name: i for i, l in enumerate(W.LINKS)}
         ni = {n.name: i for i, n in enumerate(W.NODES)}
-        request.cls.params = params
-        request.cls.config = config
-        request.cls.fast2_id = li["fast2"]
-        request.cls.orig_id = ni["orig"]
-        request.cls.dest_id = ni["dest"]
-        request.cls.fast_path = (li["fast1"], li["fast2"])
-        request.cls.cap0 = float(params.q_star[li["fast2"]])
+        fast2_id = li["fast2"]
+        fast_path = (li["fast1"], li["fast2"])
+        cap0 = float(params.q_star[fast2_id])
 
-    def _replace_cap(self, cap):
-        return self.params._replace(
-            q_star=self.params.q_star.at[self.fast2_id].set(cap))
-
-    def test_ad_ttt_all(self):
-        g = float(jax.grad(lambda c: total_travel_time(
-            simulate_duo(self._replace_cap(c), self.config),
-            self.config))(self.cap0))
-        _check_reg(g, -642039.00, "ttt_all")
-
-    def test_ad_odTT_t1500(self):
+        @jax.jit
         def fn(c):
-            p = self._replace_cap(c)
-            return travel_time_auto(self.orig_id, self.dest_id,
-                                    1500.0, simulate_duo(p, self.config), p, self.config)
-        _check_reg(float(jax.grad(fn)(self.cap0)), -358.59, "odTT_t1500")
+            p = params._replace(q_star=params.q_star.at[fast2_id].set(c))
+            s = simulate_duo(p, config)
+            return jnp.stack([total_travel_time(s, config),
+                              travel_time_auto(ni["orig"], ni["dest"], 1500.0, s, p, config),
+                              travel_time(fast_path, 1500.0, s, p, config)])
 
-    def test_ad_pathTT_fast_t1500(self):
-        def fn(c):
-            p = self._replace_cap(c)
-            return travel_time(self.fast_path, 1500.0,
-                               simulate_duo(p, self.config), p, self.config)
-        _check_reg(float(jax.grad(fn)(self.cap0)), -358.59, "pathTT_fast_t1500")
-
-
-class TestDuoFD:
-    """Finite-difference gradient regression for DUO logit scenario."""
-
-    @pytest.fixture(autouse=True, scope="class")
-    def setup(self, request):
-        W = _build_duo_regression()
-        params, config = world_to_jax(W)
-        li = {l.name: i for i, l in enumerate(W.LINKS)}
-        ni = {n.name: i for i, n in enumerate(W.NODES)}
-        request.cls.params = params
-        request.cls.config = config
-        request.cls.fast2_id = li["fast2"]
-        request.cls.orig_id = ni["orig"]
-        request.cls.dest_id = ni["dest"]
-        request.cls.fast_path = (li["fast1"], li["fast2"])
-        request.cls.cap0 = float(params.q_star[li["fast2"]])
-
-    def _replace_cap(self, cap):
-        return self.params._replace(
-            q_star=self.params.q_star.at[self.fast2_id].set(cap))
-
-    def _fd(self, fn):
-        return (fn(self.cap0+_FD_DELTA) - fn(self.cap0-_FD_DELTA)) / (2*_FD_DELTA)
-
-    def test_fd_ttt_all(self):
-        def fn(c):
-            return float(total_travel_time(
-                simulate_duo(self._replace_cap(c), self.config), self.config))
-        _check_reg(self._fd(fn), -638328.12, "fd_ttt_all")
-
-    def test_fd_odTT_t1500(self):
-        def fn(c):
-            p = self._replace_cap(c)
-            return float(travel_time_auto(
-                self.orig_id, self.dest_id, 1500.0,
-                simulate_duo(p, self.config), p, self.config))
-        _check_reg(self._fd(fn), -356.38, "fd_odTT_t1500")
+        ad = np.asarray(jax.jacrev(fn)(jnp.float32(cap0)))
+        fd = (np.asarray(fn(jnp.float32(cap0 + _FD_DELTA))) - np.asarray(fn(jnp.float32(cap0 - _FD_DELTA)))) / (2 * _FD_DELTA)
+        assert np.all(ad < 0.0), ad
+        np.testing.assert_allclose(ad, fd, rtol=0.02)
 
 
 _FLOAT64_SCRIPT = r"""

@@ -1,5 +1,5 @@
 """
-Tests that visualization methods run without error and produce valid output.
+Tests that visualization methods run without error and produce valid output, and a smoke test of analyzer.travel_time.
 """
 
 import pytest
@@ -122,3 +122,22 @@ class TestNetworkAnim:
         assert img.format == "GIF"
         assert img.n_frames > 1
         plt.close("all")
+
+    def test_gif_creation_linkbased(self, bottleneck_world, tmp_path):
+        W, _, _ = bottleneck_world
+        out = str(tmp_path / "test_linkbased.gif")
+        result = W.analyzer.network_anim_linkbased(timestep_skip=40, dpi=50, file_name=out)
+        img = Image.open(result)
+        assert img.format == "GIF"
+        assert img.n_frames > 1
+        plt.close("all")
+
+
+class TestTravelTime:
+    def test_shortest_path_matches_explicit_path(self, bottleneck_world):
+        """Dijkstra (path=None) equals tracing the only path, which is free flow (1000/20 + 1000/10 s) at t=0."""
+        W, link1, link2 = bottleneck_world
+        tt = W.analyzer.travel_time("orig", "dest", 0)
+        assert tt == W.analyzer.travel_time("orig", "dest", 0, path=[link1, link2])
+        assert equal_tolerance(tt, 150)
+        assert W.analyzer.travel_time("orig", "orig", 0) == 0.0

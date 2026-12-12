@@ -1,10 +1,8 @@
 """
 Verifies UNsim outputs for merging/diverging/INM nodes in various configurations.
-Tests check theoretical flow rates using equal_tolerance against cumulative
-departure rates and Edie state.
+Tests check theoretical flow rates using equal_tolerance against cumulative departure rates and Edie state.
 
-Also covers manual diverge_ratio / absorption_ratio specification
-and Incremental Node Model (INM) based on Floetteroed & Rohde (2011).
+Also covers manual diverge_ratio / absorption_ratio specification and Incremental Node Model (INM) based on Floetteroed & Rohde (2011).
 """
 
 import pytest
@@ -596,9 +594,7 @@ def test_manual_vs_auto_diverge():
 def _build_flotterod(W, sw_capacity=1400/3600):
     """Build the Floetteroed & Rohde (2011) Section 2.4 test network (Fig. 3).
 
-    Turning fractions b_SN = b_SW = 0.5, b_EW = 1, b_NW = b_NS = 0.5; priorities
-    a_N = 10, a_S = 1, a_E = 0.1; downstream supplies R_N = R_S = 1400 veh/h and
-    R_W = ``sw_capacity`` (1400 veh/h in Table 1, 400 veh/h in Table 2).
+    Turning fractions b_SN = b_SW = 0.5, b_EW = 1, b_NW = b_NS = 0.5; priorities a_N = 10, a_S = 1, a_E = 0.1; downstream supplies R_N = R_S = 1400 veh/h and R_W = ``sw_capacity`` (1400 veh/h in Table 1, 400 veh/h in Table 2).
     """
     W.addNode("O_S", 0, 0); W.addNode("O_E", 2, 0); W.addNode("O_N", 1, 2)
     W.addNode("intersection", 1, 1, turning_fractions={

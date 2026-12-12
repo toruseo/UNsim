@@ -16,7 +16,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from unsim import *
 
-W = World(name="Chicago-Sketch", tmax=10000, route_choice="duo")
+W = World(name="Chicago-Sketch", tmax=10000, route_choice="duo", duo_travel_time="instant")
 
 # Real network nodes (546)
 W.addNode("388", 453879.0, 2026305.0)
