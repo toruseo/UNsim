@@ -3,6 +3,7 @@
 # UNsim: Python/JAX traffic simulator with AutoDiff
 
 [![PyPi](https://img.shields.io/pypi/v/unsim.svg)](https://pypi.python.org/pypi/unsim)
+[![codecov](https://codecov.io/gh/toruseo/UNsim/graph/badge.svg?token=L753CHTXE9)](https://codecov.io/gh/toruseo/UNsim)
 [![arXiv](https://img.shields.io/badge/arXiv-2604.11380-b31b1b.svg)](https://doi.org/10.48550/arXiv.2604.11380)
 [![Jupyter](https://img.shields.io/badge/Jupyter_notebook-tutorial-orange)](https://github.com/toruseo/UNsim/blob/main/examples/demo01_basic_tutorial.ipynb)
 [![docs](https://img.shields.io/badge/docs-partially_available-aqua)](https://toruseo.github.io/UNsim)
