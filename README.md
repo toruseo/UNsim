@@ -135,4 +135,4 @@ If you use the code, please cite the arXiv article:
 ## Related Links
 
 - [Toru Seo (Author)](https://toruseo.jp/index_en.html)
-- [Seo Laboratory, Institute of Science Tokyo](http://seo.cv.ens.titech.ac.jp/en/)
+- [Seo Laboratory, Institute of Science Tokyo](https://toruseo.jp/lab/en/)
