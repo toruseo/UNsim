@@ -28,3 +28,6 @@ packages = {find = {include = ["unsim", "unsim.*"]}}
 
 [tool.setuptools.dynamic]
 version = {attr = "unsim.__version__"}
+
+[tool.coverage.run]
+patch = ["subprocess"]
