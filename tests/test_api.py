@@ -294,18 +294,6 @@ class TestCompilation:
         toll_ref = M.parameter("link1", "toll")
         assert toll_ref.shape == (int(M.raw.config.n_toll_steps),)
 
-    def test_duo_rl_compiles_runs_and_differentiates(self):
-        W = build_merge_world()
-        W.ROUTE_CHOICE = "duo_rl"
-        M = W.compile(backend="jax")
-        assert M.raw.config.use_rl
-        assert M.raw.config.rl_pi.shape == (3, 1)
-        R = M.run()
-        assert float(R.metrics.total_travel_time()) > 0.0
-        u1 = M.parameter("link1", "free_flow_speed")
-        _, grad = M.objective(lambda R: R.metrics.total_travel_time()).value_and_gradient(wrt=[u1])
-        assert np.isfinite(float(grad[u1]))
-
     def test_parameter_ref_equality(self):
         M = build_merge_world().compile(backend="jax")
         r1 = M.parameter("link1", "free_flow_speed")

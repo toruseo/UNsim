@@ -1025,7 +1025,7 @@ class DifferentiableWorld:
         # Destination ordering must match world_to_jax (sorted destination names).
         dests = sorted(set(d for _, d, _, _, _ in self._world.demand_info))
         self._dest_index = {name: i for i, name in enumerate(dests)}
-        if self.route_choice in ("duo", "duo_multipoint", "duo_logit", "duo_rl"):
+        if self.route_choice in ("duo", "duo_multipoint", "duo_logit"):
             self._simulate = core.simulate_duo
         elif self.route_choice == "aon":
             self._simulate = core.simulate_aon
