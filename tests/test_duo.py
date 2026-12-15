@@ -27,9 +27,9 @@ def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="stric
     Parameters
     ----------
     route_choice : str
-        "duo", "duo_logit" or "duo_rl".
+        "duo" or "duo_logit".
     logit_temperature : float
-        Temperature for duo_logit and duo_rl (ignored for duo).
+        Temperature for duo_logit (ignored for duo).
     node_fifo : str
         "strict" or "coarse".
     duo_travel_time : str
@@ -37,7 +37,7 @@ def _build_kuwahara(route_choice="duo", logit_temperature=60.0, node_fifo="stric
     """
     kwargs = {"tmax": 5*3600, "print_mode": 0, "route_choice": route_choice, "node_fifo": node_fifo,
               "duo_travel_time": duo_travel_time}
-    if route_choice in ("duo_logit", "duo_rl"):
+    if route_choice == "duo_logit":
         kwargs["logit_temperature"] = logit_temperature
     W = World(**kwargs)
 
@@ -338,6 +338,11 @@ class TestFIFO:
         with pytest.raises(ValueError):
             World(tmax=100, print_mode=0, route_choice="duo", fifo_segments=0, duo_travel_time="instant")
 
+    def test_invalid_route_choice(self):
+        with pytest.raises(ValueError, match="route_choice"):
+            World(tmax=100, print_mode=0, route_choice="duo_typo")
+        assert World(tmax=100, print_mode=0, route_choice=None).ROUTE_CHOICE == "duo_logit"
+
     @pytest.mark.parametrize("scenario", ["time_separated", "general_node", "kuwahara_duo", "kuwahara_logit", "grid_logit"])
     def test_inflow_within_supply(self, scenario):
         """No link receives more than its supply, also in the steps in which the destination composition of a cohort changes."""
@@ -345,6 +350,59 @@ class TestFIFO:
         supplies = _run_recording_supplies(W)
         inflow = np.diff(np.array([l.cum_arrival for l in W.LINKS]), axis=1) / W.DELTAT
         assert np.all(inflow <= supplies + 1e-9)
+
+    def test_intermediate_destination_does_not_consume_outlink_supply(self):
+        """Absorbed vehicles at an intermediate destination do not consume outlink supply or trigger equal-split blocking."""
+        from unsim.unsim import _cohort_segments, _inm_fifo
+
+        # Unit check: dest 0 is absorbed at this node (P[0, :] = 0), dest 1 goes to outlink 0 (P[1, 0] = 1).
+        P = np.array([[0.0, 0.0], [1.0, 0.0]])
+        cum_agg = np.array([0.0, 10.0])
+        # 50% absorbed, 50% to outlink 0 -> tf = [0.5, 0.0]
+        cum_d_mix = np.array([[0.0, 5.0], [0.0, 5.0]])
+        ends, tf = _cohort_segments(cum_agg, cum_d_mix, 0.0, np.zeros(2), 1.0, 1.0, 1, P, 4)
+        np.testing.assert_allclose(tf[0], [0.5, 0.0])
+        # Supply = 0.5 equals through-demand (0.5): all 1.0 veh/s exits freely
+        q_in, q_out = _inm_fifo(ends[None], tf[None], [1.0], [0.5, 1.0], 1e10)
+        np.testing.assert_allclose(q_in, [1.0])
+        np.testing.assert_allclose(q_out, [0.5, 0.0])
+        # Supply = 0.3 < 0.5: FIFO caps outflow at 0.3 / 0.5 = 0.6 veh/s so outlink 0 uses 100% of supply 0.3
+        q_in, q_out = _inm_fifo(ends[None], tf[None], [1.0], [0.3, 1.0], 1e10)
+        np.testing.assert_allclose(q_in, [0.6])
+        np.testing.assert_allclose(q_out, [0.3, 0.0])
+
+        # 100% absorbed inlink 0 alongside congested through-inlink 1 (dest 1 -> outlink 0, supply 0.3):
+        # inlink 0 must have tf = [0, 0], exit at full demand 0.4, and not steal supply from inlink 1.
+        cum_d_abs = np.array([[0.0, 10.0], [0.0, 0.0]])
+        cum_d_thr = np.array([[0.0, 0.0], [0.0, 10.0]])
+        ends0, tf0 = _cohort_segments(cum_agg, cum_d_abs, 0.0, np.zeros(2), 0.4, 1.0, 1, P, 4)
+        ends1, tf1 = _cohort_segments(cum_agg, cum_d_thr, 0.0, np.zeros(2), 0.8, 1.0, 1, P, 4)
+        np.testing.assert_allclose(tf0[0], [0.0, 0.0])
+        np.testing.assert_allclose(tf1[0], [1.0, 0.0])
+        q_in, q_out = _inm_fifo(
+            np.stack([ends0, ends1]), np.stack([tf0, tf1]), [1.0, 1.0], [0.3, 0.0], 1e10
+        )
+        np.testing.assert_allclose(q_in, [0.4, 0.3])
+        np.testing.assert_allclose(q_out, [0.3, 0.0])
+
+        # End-to-end simulation check: 50% A->B (absorbed) + 50% A->C (through) with cap(BC)=0.5 builds no queue on AB
+        for rc in ("duo", "duo_logit"):
+            W = World(tmax=600, deltat=20, print_mode=0, route_choice=rc,
+                      logit_temperature=60.0, node_fifo="strict", duo_travel_time="instant")
+            W.addNode("A", 0, 0)
+            W.addNode("B", 1, 0)
+            W.addNode("C", 2, 0)
+            W.addLink("AB", "A", "B", length=400, free_flow_speed=20, capacity=1.5)
+            W.addLink("BC", "B", "C", length=400, free_flow_speed=20, capacity=0.5)
+            W.adddemand("A", "B", 0, 300, 0.5)
+            W.adddemand("A", "C", 0, 300, 0.5)
+            W.exec_simulation()
+            ab = W.get_link("AB")
+            bc = W.get_link("BC")
+            out_ab = np.diff(ab.cum_departure) / W.DELTAT
+            in_bc = np.diff(bc.cum_arrival) / W.DELTAT
+            np.testing.assert_allclose(out_ab[5:15], 1.0, atol=1e-6)
+            np.testing.assert_allclose(in_bc[5:15], 0.5, atol=1e-6)
 
 
 # ================================================================
@@ -354,7 +412,7 @@ class TestFIFO:
 try:
     import jax
     import jax.numpy as jnp
-    from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time, rl_route_prob
+    from unsim.unsim_diff import world_to_jax, simulate_duo, total_travel_time
     HAS_JAX = True
 except (ImportError, RuntimeError):
     HAS_JAX = False
@@ -395,6 +453,20 @@ class TestCoarse:
         assert W.NODE_FIFO == "strict"
 
 
+def _build_two_degree_groups():
+    """Feed a six-way merge from both single-exit and split origins."""
+    W = World(tmax=1200, deltat=10, print_mode=0, route_choice="duo_logit", duo_travel_time="instant")
+    W.addNode("M", 1, 0)
+    W.addNode("D", 2, 0)
+    for i in range(6):
+        W.addNode(str(i), 0, i)
+        W.addLink(str(i), str(i), "M", length=1000, free_flow_speed=20, capacity=0.6)
+        W.adddemand(str(i), "D", 0, 500, 0.2)
+    W.addLink("exit", "M", "D", length=1000, free_flow_speed=20, capacity=0.7)
+    W.addLink("bypass", "0", "D", length=2500, free_flow_speed=20, capacity=0.6)
+    return W
+
+
 def _build_grid_logit():
     W = _build_grid()
     W.ROUTE_CHOICE = "duo_logit"
@@ -417,13 +489,12 @@ _EQUIV_SCENARIOS = {
     "time_separated": _build_time_separated,
     "general_node": _build_general_node,
     "origin_bottleneck": _build_origin_bottleneck,
+    "two_degree_groups": _build_two_degree_groups,
     "grid_duo": lambda: _build_grid(),  # defined below
     "grid_logit": _build_grid_logit,
     "time_separated_1seg": _single_segment(_build_time_separated),
     "kuwahara_logit_1seg": _single_segment(lambda: _build_kuwahara("duo_logit")),
     "grid_logit_1seg": _single_segment(_build_grid_logit),
-    "kuwahara_rl": lambda: _build_kuwahara("duo_rl"),
-    "grid_rl": lambda: _build_grid_rl(),  # defined below
 }
 
 
@@ -502,6 +573,54 @@ class TestFIFOJAX:
             q_jax = solve(jnp.asarray(ends, jnp.float32)[None], jnp.asarray(tf, jnp.float32)[None], jnp.asarray(alpha, jnp.float32)[None],
                           jnp.asarray(sup, jnp.float32)[None], jnp.full(1, 1e10, jnp.float32), jnp.ones((1, 3), bool), jnp.ones((1, 3), bool))[0]
             np.testing.assert_allclose(np.asarray(q_jax), q_py, atol=1e-5)
+
+    def test_fifo_search_rounded_plateau(self):
+        """Count every qualifying sample despite a one-ulp drop on a plateau."""
+        from unsim.unsim_diff import _fifo_search
+        curves = np.full((1, 361), 20000, dtype=np.float32)
+        curves[0, 0] = 0
+        curves[0, 150] = np.nextafter(curves[0, 150], np.float32(0))
+        np.testing.assert_array_equal(_fifo_search(curves, curves[:, 150], 200), [2])
+        np.testing.assert_array_equal(_fifo_search(curves, curves[:, 1], 200, right=False), [2])
+
+    @pytest.mark.parametrize("width", [8, 128, 129, 256, 361])
+    def test_fifo_search_prefix(self, width):
+        """Compare both insertion rules on plateaus and at the ends of partially written curves."""
+        from unsim.unsim_diff import _fifo_search
+        rng = np.random.default_rng(21)
+        curves = rng.integers(0, 3, (32, width)).cumsum(axis=1).astype(np.float32)
+        search = jax.jit(_fifo_search, static_argnames=("right",))
+        for t in (0, 1, width // 2, width - 1):
+            values = curves[np.arange(len(curves)), rng.integers(t + 1, size=len(curves))]
+            values[:2] = [-1, curves.max() + 1]
+            prefix = curves.copy()
+            prefix[:, t + 1:] = 0
+            for right in (True, False):
+                expected = [np.searchsorted(row[:t + 1], v, side="right" if right else "left") for row, v in zip(prefix, values)]
+                np.testing.assert_array_equal(search(prefix, values, t, right=right), expected)
+
+    def test_single_exit_origin_flow(self):
+        """Match the segmented INM and its derivatives at empty, blocked and tied queues."""
+        from unsim.unsim_diff import _inm_fifo_batch, _single_exit_origin_flow
+        inputs = jnp.array([[0., 2., 3.], [1e-11, 2., 3.], [2., 0., 3.], [2., 3., 0.],
+                            [2., 2., 3.], [2., 3., 2.], [3., 2., 2.], [3., 1., 2.],
+                            [3., 2., 1.], [1., 2., 3.], [3., 1.5, 2.]], dtype=jnp.float32)
+
+        def reference(x):
+            """Solve one virtual inlink with four equal segments."""
+            d, s, cap = x.T
+            ends = d[:, None, None] * jnp.arange(1, 5) / 4
+            active = jnp.ones((len(x), 1), dtype=bool)
+            return _inm_fifo_batch(ends, jnp.ones_like(ends[..., None]), jnp.ones_like(d[:, None]),
+                                   s[:, None], cap, active, active)[:, 0]
+
+        def direct(x):
+            """Solve each queue directly."""
+            return _single_exit_origin_flow(*x.T)
+
+        np.testing.assert_allclose(direct(inputs), reference(inputs))
+        np.testing.assert_allclose(jax.grad(lambda x: direct(x).sum())(inputs),
+                                   jax.grad(lambda x: reference(x).sum())(inputs), atol=1e-6)
 
     def test_inm_fifo_zero_demand_derivative(self):
         """An inlink without demand sends nothing, and its outflow has the derivative of its demand unless an outlink has no supply."""
@@ -698,6 +817,51 @@ class TestCoarseJAX:
         np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol)
         np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol)
 
+    @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
+    def test_intermediate_destination_total_count_tf_and_grad(self, node_fifo):
+        """JAX matches Python with total-count tf normalization at intermediate destinations, and AD matches FD."""
+        W = World(tmax=900, deltat=30, print_mode=0, route_choice="duo_logit",
+                  logit_temperature=60.0, node_fifo=node_fifo, duo_travel_time="average")
+        W.addNode("A", 0, 0)
+        W.addNode("E", 0, 1)
+        W.addNode("B", 1, 0)
+        W.addNode("C", 2, 0)
+        W.addNode("D", 2, 1)
+        W.addLink("AB", "A", "B", length=600, free_flow_speed=20, capacity=1.5)
+        W.addLink("EB", "E", "B", length=600, free_flow_speed=20, capacity=1.5)
+        W.addLink("BC", "B", "C", length=600, free_flow_speed=20, capacity=0.4)
+        W.addLink("BD", "B", "D", length=600, free_flow_speed=20, capacity=1.0)
+        W.addLink("DC", "D", "C", length=600, free_flow_speed=20, capacity=1.0)
+        W.adddemand("A", "B", 0, 450, 0.4)
+        W.adddemand("E", "B", 0, 450, 0.3)
+        W.adddemand("E", "C", 0, 450, 0.6)
+        W.adddemand("E", "D", 0, 450, 0.2)
+
+        params, config = world_to_jax(W)
+        state_jax = simulate_duo(params, config, differentiable=False)
+        W.exec_simulation()
+        ca_py = np.stack([l.cum_arrival for l in W.LINKS])
+        cd_py = np.stack([l.cum_departure for l in W.LINKS])
+        np.testing.assert_allclose(np.asarray(state_jax.cum_arrival), ca_py, atol=1e-2)
+        np.testing.assert_allclose(np.asarray(state_jax.cum_departure), cd_py, atol=1e-2)
+
+        if node_fifo == "strict":
+            out_ab = np.diff(W.get_link("AB").cum_departure) / W.DELTAT
+            np.testing.assert_allclose(out_ab[3:15], 0.4, atol=1e-6)
+
+        toll0 = jnp.zeros((config.n_dests, config.n_links, config.n_toll_steps), dtype=jnp.float32)
+        p_dest = params._replace(toll=toll0)
+        z = jnp.array(np.random.default_rng(11).normal(size=toll0.shape), dtype=jnp.float32)
+        f = jax.jit(lambda s: total_travel_time(
+            simulate_duo(p_dest._replace(toll=toll0 + s * z), config, differentiable=True), config))
+        g_ad = float(jax.grad(f)(0.0))
+        _, g_jvp = jax.jvp(f, (0.0,), (1.0,))
+        np.testing.assert_allclose(g_jvp, g_ad, rtol=1e-4)
+        h = 0.5
+        g_fd = (float(f(h)) - float(f(-h))) / (2 * h)
+        assert abs(g_fd) > 1.0
+        assert abs(g_ad - g_fd) < 0.02 * abs(g_fd)
+
 
 def _build_kuwahara_dt30(route_choice, duo_travel_time="average"):
     """Kuwahara network with deltat = 30 s, so that one route update interval (300 s) holds 10 steps."""
@@ -802,6 +966,61 @@ class TestAverageTravelTime:
 class TestDUOLogitJAX:
     """JAX duo_logit: numerical agreement and gradient support."""
 
+    def test_route_softmax_jvp(self):
+        """Check tied logits, padding and a common shift against the analytic derivative."""
+        from unsim.unsim_diff import _route_softmax
+        logits = np.array([[-13.986654, -8.460191, -4.2093005, -1e15], [1., 1., 0., -1e15], [0., 0., 0., 0.]], dtype=np.float32)
+        direction = np.array([[1., 2., -1., 0.], [-2., 3., 1., 0.], [1., 1., 1., 1.]], dtype=np.float32)
+        weights = np.exp(logits.astype(float) - logits.max(axis=-1, keepdims=True))
+        ref = weights / weights.sum(axis=-1, keepdims=True)
+        tangent = ref * (direction - (ref * direction).sum(axis=-1, keepdims=True))
+        p, dp = jax.jvp(_route_softmax, (jnp.asarray(logits),), (jnp.asarray(direction),))
+        np.testing.assert_allclose(p, ref, rtol=1e-6)
+        np.testing.assert_allclose(dp, tangent, atol=2e-7)
+
+    def test_toll_gradient_checkpoint(self):
+        """Compare the same strict FIFO toll gradient with and without rematerialization."""
+        params, config = world_to_jax(_build_kuwahara_dt30("duo_logit"))
+
+        def loss(toll, interval):
+            """Include travel time feedback between route updates."""
+            state = simulate_duo(params._replace(toll=toll), config, checkpoint_every=interval)
+            return total_travel_time(state, config)
+
+        evaluate = jax.jit(jax.value_and_grad(loss), static_argnums=1)
+        ref, g = evaluate(params.toll, None)
+        value, gc = evaluate(params.toll, 5 * config.route_update_interval)
+        np.testing.assert_allclose(value, ref, rtol=1e-6)
+        assert np.linalg.norm(g) > 0
+        assert np.linalg.norm(gc - g) < 1e-4 * np.linalg.norm(g)
+
+    @pytest.mark.parametrize("fifo", ["strict", "coarse"])
+    def test_link_probabilities_match_slot_routing(self, fifo, monkeypatch):
+        """Compare the link and slot layouts for destination-specific tolls and their gradients."""
+        import unsim.unsim_diff as ud
+        params, config = world_to_jax(_build_kuwahara("duo_logit", node_fifo=fifo))
+        toll = jnp.arange(config.n_dests * params.toll.size, dtype=params.toll.dtype).reshape((config.n_dests,) + params.toll.shape) % 13
+
+        def loss(t):
+            """Return travel time for the given tolls."""
+            return total_travel_time(simulate_duo(params._replace(toll=t), config), config)
+
+        update = ud._duo_route_update
+
+        def slots_only(*args):
+            """Use the original downstream scatter and padded turning fractions."""
+            tree, match, _, tt_sum = update(*args)
+            return tree, match, None, tt_sum
+
+        value, grad = jax.value_and_grad(loss)(toll)
+        monkeypatch.setattr(ud, "_duo_route_update", slots_only)
+        ref, ref_grad = jax.value_and_grad(loss)(toll)
+        np.testing.assert_allclose(value, ref, rtol=1e-5)
+        # The two layouts accumulate the float32 adjoints in different orders.
+        scale = float(jnp.max(jnp.abs(ref_grad)))
+        assert scale > 0
+        assert float(jnp.max(jnp.abs(grad - ref_grad))) < 1e-5 * scale
+
     def test_grad_toll_nonzero(self):
         """Toll gradient is non-zero for duo_logit, and the OD demand gradient is finite."""
         W = World(tmax=3600, print_mode=0, route_choice="duo_logit",
@@ -818,6 +1037,55 @@ class TestDUOLogitJAX:
         assert jnp.all(jnp.isfinite(grads.toll))
         assert float(jnp.linalg.norm(grads.toll)) > 1e-6
         assert jnp.all(jnp.isfinite(grads.od_demand_rate))
+
+    def test_bellman_ford_ties(self):
+        """A tie keeps an earlier path or chooses the lowest link ID within a round."""
+        from unsim.unsim_diff import bellman_ford_reverse
+        W = World(tmax=100, route_choice="duo_logit", duo_travel_time="instant", print_mode=0)
+        for i in range(4):
+            W.addNode(str(i), i, 0)
+        for k, (i, j) in enumerate([(0, 1), (1, 2), (1, 2), (0, 2), (0, 3)]):
+            W.addLink(str(k), str(i), str(j), length=1000)
+        W.adddemand("0", "2", 0, 100, 0.1)
+        _, config = world_to_jax(W)
+        costs = jnp.array([1., 1., 1., 2., 1.], dtype=jnp.float32)
+        dist, pred = bellman_ford_reverse(costs, 2, config)
+        np.testing.assert_array_equal(pred, [3, 1, -1, -1])
+        np.testing.assert_array_equal(dist[:3], [2., 1., 0.])
+        assert dist[3] > 1e14
+        # Reverse the padded slots so the first minimizing slot has the larger ID.
+        swapped = config._replace(node_outlinks=config.node_outlinks[:, ::-1])
+        dist2, pred2 = bellman_ford_reverse(costs, 2, swapped)
+        np.testing.assert_array_equal(dist2, dist)
+        np.testing.assert_array_equal(pred2, pred)
+        jac = jax.jacrev(lambda c: bellman_ford_reverse(c, 2, config)[0])(costs)
+        np.testing.assert_array_equal(jac[:2], np.eye(5)[[3, 1]])
+
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_bellman_ford_all_dests(self, shared):
+        """Compare batched shortest paths and their derivatives with independent trees."""
+        from unsim.unsim_diff import bellman_ford_all_dests, bellman_ford_reverse
+        _, config = world_to_jax(_build_grid())
+        shape = (config.n_links,) if shared else (config.n_dests, config.n_links)
+        rng = np.random.default_rng(42)
+        costs = jnp.asarray(rng.uniform(50, 150, shape), dtype=config.dtype)
+        direction = jnp.asarray(rng.normal(size=shape), dtype=config.dtype)
+
+        def separate(x):
+            """Solve one scalar destination at a time."""
+            rows = [bellman_ford_reverse(x if shared else x[i], dest, config) for i, dest in enumerate(config.dest_node_ids)]
+            return tuple(jnp.stack(field) for field in zip(*rows))
+
+        batch = jax.jit(lambda x: bellman_ford_all_dests(x, config))
+        (dist, pred), (dd, _) = jax.jvp(batch, (costs,), (direction,))
+        (ref, tree), (dr, _) = jax.jvp(separate, (costs,), (direction,))
+        np.testing.assert_array_equal(dist, ref)
+        np.testing.assert_array_equal(pred, tree)
+        np.testing.assert_allclose(dd, dr, atol=1e-6)
+        weights = jnp.arange(dist.size, dtype=costs.dtype).reshape(dist.shape)
+        grad = jax.grad(lambda x: jnp.sum(weights * batch(x)[0]))(costs)
+        expected = jax.grad(lambda x: jnp.sum(weights * separate(x)[0]))(costs)
+        np.testing.assert_array_equal(grad, expected)
 
     def test_bellman_ford_derivative_matches_unrolled(self):
         """Tree-based derivative of bellman_ford_reverse equals AD through the relaxation iterations.
@@ -839,6 +1107,62 @@ class TestDUOLogitJAX:
         assert jac_ref.sum() > config.n_nodes
         np.testing.assert_array_equal(jac_rev, jac_ref)
         np.testing.assert_array_equal(jac_fwd, jac_ref)
+
+    @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
+    def test_destination_outlinks_zero_prob_and_grad(self, node_fifo):
+        """Outlinks leaving a destination node receive zero probability in duo_logit (Python and JAX) and AD matches FD."""
+        from unsim.unsim_diff import bellman_ford_all_dests, _duo_route_match
+
+        W = World(tmax=1200, deltat=30, print_mode=0, route_choice="duo_logit",
+                  logit_temperature=60.0, node_fifo=node_fifo, duo_travel_time="average")
+        W.addNode("A", 0, 0)
+        W.addNode("B", 1, 0)
+        W.addNode("C", 2, 0)
+        W.addNode("D", 2, 1)
+        W.addLink("AB", "A", "B", length=600, free_flow_speed=20, capacity=1.5)
+        W.addLink("BC", "B", "C", length=600, free_flow_speed=20, capacity=0.5)
+        W.addLink("BD", "B", "D", length=600, free_flow_speed=20, capacity=1.0)
+        W.addLink("CB", "C", "B", length=600, free_flow_speed=20, capacity=1.0)
+        W.addLink("DC", "D", "C", length=600, free_flow_speed=20, capacity=1.0)
+        W.adddemand("A", "B", 0, 600, 0.5)
+        W.adddemand("A", "C", 0, 600, 0.6)
+        W.adddemand("A", "D", 0, 600, 0.3)
+
+        params, config = world_to_jax(W)
+        ff = config.link_lengths / params.u
+        dists, nxt = bellman_ford_all_dests(ff, config)
+        rm = np.asarray(_duo_route_match(nxt, dists, ff, config))
+        dest_ids = np.asarray(config.dest_node_ids)
+        # Destination nodes B and C have outlinks, yet their own-destination probabilities must be zero
+        assert (np.asarray(config.node_n_outlinks)[dest_ids] > 0).any()
+        np.testing.assert_array_equal(rm[np.arange(config.n_dests), dest_ids, :], 0.0)
+
+        # Python routing matrices also zero out own-destination rows and match JAX simulation
+        W.finalize_scenario()
+        tree_arr, dist_arr, lc_arr = W._duo_shortest_trees(0.0)
+        route_P = W._duo_route_matrices(tree_arr, dist_arr, lc_arr)
+        for di, ni in enumerate(W._duo_dest_node_idxs):
+            if route_P[ni] is not None:
+                np.testing.assert_array_equal(route_P[ni][di, :], 0.0)
+
+        state_jax = simulate_duo(params, config, differentiable=False)
+        W.exec_simulation()
+        ca_py = np.stack([l.cum_arrival for l in W.LINKS])
+        np.testing.assert_allclose(np.asarray(state_jax.cum_arrival), ca_py, atol=1e-2)
+
+        # Destination-specific toll AD (VJP and JVP) vs central finite differences
+        toll0 = jnp.zeros((config.n_dests, config.n_links, config.n_toll_steps), dtype=jnp.float32)
+        p_dest = params._replace(toll=toll0)
+        z = jnp.array(np.random.default_rng(7).normal(size=toll0.shape), dtype=jnp.float32)
+        f = jax.jit(lambda s: total_travel_time(
+            simulate_duo(p_dest._replace(toll=toll0 + s * z), config, differentiable=True), config))
+        g_ad = float(jax.grad(f)(0.0))
+        _, g_jvp = jax.jvp(f, (0.0,), (1.0,))
+        np.testing.assert_allclose(g_jvp, g_ad, rtol=1e-4)
+        h = 0.5
+        g_fd = (float(f(h)) - float(f(-h))) / (2 * h)
+        assert abs(g_fd) > 1.0
+        assert abs(g_ad - g_fd) < 0.02 * abs(g_fd)
 
 
 # ================================================================
@@ -1073,224 +1397,3 @@ def _build_grid():
                       backward_wave_speed=5, capacity=1.0)
         W.adddemand(on, dn, ts, te, fl)
     return W
-
-
-def _build_grid_rl():
-    W = _build_grid()
-    W.ROUTE_CHOICE = "duo_rl"
-    return W
-
-
-# ================================================================
-# Recursive logit ("duo_rl") tests
-# ================================================================
-
-class TestRecursiveLogit:
-    """Node-based recursive logit route choice (NumPy reference functions and Python simulation)."""
-
-    def test_two_path_network_equals_path_logit(self):
-        """Without cycles the branching probabilities multiply to the path logit of the effective costs.
-
-        O -> A -> D and O -> B -> D: p(O->A) = exp(-c_upper/tau) / (exp(-c_upper/tau) + exp(-c_lower/tau)) with c_path = sum of link costs + 2 * delta (no backtrack penalty on links toward D).
-        """
-        tau, delta = 60.0, 0.05
-        link_from = np.array([0, 1, 0, 2])
-        link_to = np.array([1, 3, 2, 3])
-        cost = np.array([100.0, 150.0, 120.0, 100.0])
-        dest = np.array([3])
-        pi = rl_backtrack_penalty(cost, link_from, link_to, dest, 4, 1.5)
-        np.testing.assert_array_equal(pi, 0.0)
-        p = rl_route_prob_np(cost[:, None] + pi + delta, link_from, link_to, dest, 4, tau, 50)
-        c_up, c_lo = 250.0 + 2 * delta, 220.0 + 2 * delta
-        expected = np.exp(-c_up / tau) / (np.exp(-c_up / tau) + np.exp(-c_lo / tau))
-        np.testing.assert_allclose(p[0, 0], expected, rtol=1e-10)
-        np.testing.assert_allclose(p[[1, 3], 0], 1.0)
-
-    def test_backtrack_penalty_and_fixed_point(self):
-        """Two-way road O <-> A -> D: the backward link carries the penalty and the iteration reaches the soft Bellman fixed point."""
-        tau = 60.0
-        link_from = np.array([0, 1, 1])
-        link_to = np.array([1, 0, 2])
-        cost = np.array([100.0, 100.0, 50.0])
-        dest = np.array([2])
-        pi = rl_backtrack_penalty(cost, link_from, link_to, dest, 3, 1.5)
-        # phi(O) = 150, phi(A) = 50: only A -> O goes away from D
-        np.testing.assert_allclose(pi[:, 0], [0.0, 1.5 * 100.0, 0.0])
-        cost_eff = cost[:, None] + pi + 0.05
-        p = rl_route_prob_np(cost_eff, link_from, link_to, dest, 3, tau, 50)
-        # Fixed point: V_A = -tau log(exp(-(c_AO + V_O)/tau) + exp(-c_AD/tau)), V_O = c_OA + V_A
-        V_O = 0.0
-        for _ in range(200):
-            V_A = -tau * np.log(np.exp(-(cost_eff[1, 0] + V_O) / tau) + np.exp(-cost_eff[2, 0] / tau))
-            V_O = cost_eff[0, 0] + V_A
-        p_AO = np.exp(-(cost_eff[1, 0] + V_O) / tau) / (np.exp(-(cost_eff[1, 0] + V_O) / tau) + np.exp(-cost_eff[2, 0] / tau))
-        np.testing.assert_allclose(p[1, 0], p_AO, rtol=1e-8)
-        np.testing.assert_allclose(p[0, 0], 1.0)
-
-    def test_backtrack_penalty_matches_bellman_ford(self):
-        """The Dijkstra potentials of the penalty equal a plain Bellman-Ford: on the grid with random costs, and on a small network with parallel links (the cheaper one counts) and a node without links (unreachable)."""
-        def penalty_bellman_ford(cost, link_from, link_to, dest_ids, n_nodes, alpha):
-            ar = np.arange(len(dest_ids))
-            phi = np.full((n_nodes, len(dest_ids)), RL_INF)
-            phi[dest_ids, ar] = 0.0
-            for _ in range(n_nodes):
-                for o in range(len(cost)):
-                    phi[link_from[o]] = np.minimum(phi[link_from[o]], phi[link_to[o]] + cost[o])
-                phi[dest_ids, ar] = 0.0
-            pi = alpha * np.maximum(0.0, phi[link_to] - phi[link_from])
-            pi[phi[link_to] >= RL_INF] = RL_INF
-            return pi
-
-        W = _build_grid_rl()
-        W.finalize_scenario()
-        cost = np.random.default_rng(0).uniform(10.0, 200.0, len(W.LINKS))
-        args = (cost, W._duo_link_from_idx, W._duo_link_to_idx, W._rl_dest_ids, len(W.NODES), 1.5)
-        np.testing.assert_allclose(rl_backtrack_penalty(*args), penalty_bellman_ford(*args), rtol=1e-12)
-        args = (np.array([5.0, 3.0, 2.0, 1.0, 4.0]), np.array([0, 0, 1, 2, 3]), np.array([1, 1, 2, 0, 0]), np.array([2, 0]), 5, 1.0)
-        np.testing.assert_allclose(rl_backtrack_penalty(*args), penalty_bellman_ford(*args), rtol=1e-12)
-
-    def test_existence_check_rejects_large_temperature(self):
-        """On the two-way grid a very large temperature gives the cycles a weight above 1; the acyclic Kuwahara network passes at any temperature (nilpotent weight matrix)."""
-        W = _build_grid_rl()
-        W.LOGIT_TEMPERATURE = 1e6
-        with pytest.raises(ValueError, match="spectral radius"):
-            W.finalize_scenario()
-        W = _build_grid_rl()
-        W.finalize_scenario()
-        assert W._rl_pi.shape == (len(W.LINKS), len(W._destinations))
-        W = _build_kuwahara("duo_rl", logit_temperature=1e6)
-        W.finalize_scenario()
-
-    def test_existence_check_matches_spectral_radius(self):
-        """The check raises iff the largest spectral radius exceeds rl_rho_max, through each of its paths on the grid: row sums below the margin, the sparse M-matrix solve, and rejection (the spectral radius crosses 0.9 near tau = 120 s)."""
-        W = _build_grid_rl()
-        W.finalize_scenario()
-        link_from, link_to, dest_ids, n_nodes = W._duo_link_from_idx, W._duo_link_to_idx, W._rl_dest_ids, len(W.NODES)
-        cost_eff = np.array([l.length / l.u for l in W.LINKS])[:, None] + W._rl_pi
-        rho_max = 0.9
-        paths = set()
-        for tau in np.linspace(60.0, 160.0, 21):
-            w = np.exp(-cost_eff / tau)
-            rho, row_sum = 0.0, 0.0
-            for di, dest in enumerate(dest_ids):
-                wd = w[:, di] * (link_from != dest)
-                M = np.zeros((n_nodes, n_nodes))
-                np.add.at(M, (link_from, link_to), wd)
-                rho = max(rho, np.abs(np.linalg.eigvals(M)).max())
-                row_sum = max(row_sum, np.bincount(link_from, weights=wd, minlength=n_nodes).max())
-            if rho > rho_max:
-                paths.add("reject")
-                with pytest.raises(ValueError, match="spectral radius"):
-                    rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max)
-            else:
-                paths.add("row_sum" if row_sum <= rho_max else "solve")
-                rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max)
-        assert paths == {"row_sum", "solve", "reject"}
-
-    def test_runs_and_conserves(self):
-        W = _build_kuwahara("duo_rl")
-        W.exec_simulation()
-        W.analyzer.basic_analysis()
-        total_absorbed = sum(n.absorbed_count for n in W.NODES)
-        remaining = W.get_node("1").demand_queue + sum(l.cum_arrival[-1] - l.cum_departure[-1] for l in W.LINKS)
-        assert equal_tolerance(total_absorbed + remaining, W.analyzer.trip_all, rel_tol=0.01)
-        for link in W.LINKS:
-            sum_arr = sum(link.cum_arrival_d[d][-1] for d in W._destinations)
-            assert abs(link.cum_arrival[-1] - sum_arr) < 1
-
-    def test_freeway_preferred_then_switching(self):
-        W = _build_kuwahara("duo_rl")
-        W.exec_simulation()
-        t_idx = min(int(1000 / W.DELTAT), W.TSIZE)
-        assert W.get_link("1_4").cum_arrival[t_idx] > W.get_link("1_2").cum_arrival[t_idx]
-        assert W.get_link("1_2").cum_arrival[-1] > 100
-
-
-@pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
-class TestRecursiveLogitJAX:
-    """JAX recursive logit: forward equals the NumPy reference, implicit gradient equals finite differences."""
-
-    def _grid_costs(self):
-        params, config = world_to_jax(_build_grid_rl())
-        rng = np.random.default_rng(0)
-        ff = np.asarray(config.link_lengths) / np.asarray(params.u)
-        c = (ff * rng.uniform(1.0, 3.0, config.n_links)).astype(np.float64)
-        return config, c
-
-    def _prob_np(self, config, c, n_iter):
-        cost_eff = c[:, None] + np.asarray(config.rl_pi, dtype=np.float64)
-        return rl_route_prob_np(cost_eff, np.asarray(config.link_start_node), np.asarray(config.link_end_node),
-                                np.asarray(config.dest_node_ids), config.n_nodes, config.logit_temperature, n_iter)
-
-    def test_forward_matches_numpy(self):
-        config, c = self._grid_costs()
-        p_jax = np.asarray(rl_route_prob(jnp.array(c, dtype=jnp.float32), config))
-        np.testing.assert_allclose(p_jax, self._prob_np(config, c, config.rl_n_iter), atol=1e-5)
-        # Branching probabilities of each node with outlinks sum to one for every destination
-        sums = np.zeros((config.n_nodes, config.n_dests))
-        np.add.at(sums, np.asarray(config.link_start_node), p_jax)
-        has_out = np.asarray(config.node_n_outlinks) > 0
-        np.testing.assert_allclose(sums[has_out], 1.0, atol=1e-5)
-
-    def test_implicit_gradient_matches_finite_differences(self):
-        """Undamped adjoint (gamma = 1) at a converged fixed point reproduces central finite differences of the NumPy forward."""
-        config, c = self._grid_costs()
-        cfg = config._replace(rl_gamma_adj=1.0, rl_n_iter=200)
-        rng = np.random.default_rng(1)
-        wts = rng.normal(size=(config.n_links, config.n_dests))
-        loss = lambda cc: jnp.sum(jnp.array(wts, dtype=jnp.float32) * rl_route_prob(cc, cfg))
-        g_ad = np.asarray(jax.grad(loss)(jnp.array(c, dtype=jnp.float32)))
-        loss_np = lambda cc: np.sum(wts * self._prob_np(config, cc, 200))
-        h = 1e-4
-        g_fd = np.zeros_like(c)
-        for i in range(len(c)):
-            cp, cm = c.copy(), c.copy()
-            cp[i] += h
-            cm[i] -= h
-            g_fd[i] = (loss_np(cp) - loss_np(cm)) / (2 * h)
-        assert np.abs(g_ad - g_fd).max() < 1e-4 * np.abs(g_fd).max()
-
-    def test_damped_gradient_is_close(self):
-        """The default damping (gamma = 0.99, 50 iterations) stays within a few percent of the exact gradient."""
-        config, c = self._grid_costs()
-        cfg = config._replace(rl_gamma_adj=1.0, rl_n_iter=200)
-        rng = np.random.default_rng(1)
-        wts = jnp.array(rng.normal(size=(config.n_links, config.n_dests)), dtype=jnp.float32)
-        c32 = jnp.array(c, dtype=jnp.float32)
-        g_exact = np.asarray(jax.grad(lambda cc: jnp.sum(wts * rl_route_prob(cc, cfg)))(c32))
-        g_damped = np.asarray(jax.grad(lambda cc: jnp.sum(wts * rl_route_prob(cc, config)))(c32))
-        assert np.abs(g_damped - g_exact).max() < 0.05 * np.abs(g_exact).max()
-
-    def test_simulation_grad_finite_nonzero(self):
-        params, config = world_to_jax(_build_grid_rl())
-        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
-        assert bool(jnp.all(jnp.isfinite(g.q_star)))
-        assert bool(jnp.all(jnp.isfinite(g.toll)))
-        assert float(jnp.abs(g.toll).max()) > 0.0
-
-    @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
-    @pytest.mark.parametrize("checkpoint_every", [None, 5])
-    def test_simulation_grad_matches_finite_differences(self, node_fifo, checkpoint_every):
-        """Directional derivative of TTT along a random toll direction equals central finite differences (Kuwahara, undamped adjoint).
-
-        Covers the backward pass of the whole simulation: routing by link, recomputed turning fractions and the implicit gradient.
-        """
-        W = _build_kuwahara("duo_rl")
-        W.NODE_FIFO = node_fifo
-        params, config = world_to_jax(W)
-        config = config._replace(rl_gamma_adj=1.0, rl_n_iter=200)
-        z = jnp.array(np.random.default_rng(0).normal(size=params.toll.shape), dtype=jnp.float32)
-        f = jax.jit(lambda s: total_travel_time(
-            simulate_duo(params._replace(toll=params.toll + s * z), config, checkpoint_every=checkpoint_every), config))
-        g_ad = float(jax.grad(f)(0.0))
-        h = 1.0
-        g_fd = (float(f(h)) - float(f(-h))) / (2 * h)
-        assert abs(g_ad - g_fd) < 0.02 * abs(g_fd)
-
-    def test_destination_toll_shape(self):
-        """A destination-specific toll (n_dests, n_links) is accepted by the recursive logit."""
-        params, config = world_to_jax(_build_kuwahara("duo_rl"))
-        toll_d = jnp.broadcast_to(params.toll[None], (config.n_dests,) + params.toll.shape)
-        state_link = simulate_duo(params, config, differentiable=False)
-        state_dest = simulate_duo(params._replace(toll=toll_d), config, differentiable=False)
-        np.testing.assert_allclose(np.asarray(state_dest.cum_arrival), np.asarray(state_link.cum_arrival), atol=1e-3)

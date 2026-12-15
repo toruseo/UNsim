@@ -3,9 +3,6 @@ UNsim: Network Link Transmission Model (LTM) simulator.
 """
 
 import numpy as np
-import scipy.sparse
-import scipy.sparse.csgraph
-import scipy.sparse.linalg
 from bisect import bisect_right
 from collections import defaultdict
 from heapq import heappush, heappop
@@ -143,8 +140,8 @@ def _cohort_segments(cum_agg, cum_d, r0, r0_d, demand, dt, t_max, P, n_seg):
         Flow (veh/s) that has left when each segment is exhausted.
         Non-decreasing, and the last entry is ``demand``.
     tf : np.ndarray, (n_seg, n_out)
-        Fraction of the routed vehicles of each segment that turn to each outlink.
-        Rows sum to 1 (equal split for a segment without routed vehicles).
+        Fraction of the vehicles of each segment that turn to each outlink.
+        Rows sum to 1 minus the absorbed fraction (0 when all vehicles are absorbed; equal split for an empty segment).
     """
     K = n_seg
     j0 = bisect_right(cum_agg, r0, 0, t_max + 1) - 1
@@ -161,8 +158,9 @@ def _cohort_segments(cum_agg, cum_d, r0, r0_d, demand, dt, t_max, P, n_seg):
     # The last segment starts at a grid value, or at the first vehicle of the cohort if it is the only segment
     start_d = cum_d[:, g_prev] if K > 1 else r0_d
     counts[K - 1] = _fifo_lookup(cum_agg, cum_d, r0 + demand * dt, t_max) - start_d
-    to_out = np.maximum(counts, 0.0) @ P
-    total = to_out.sum(axis=1, keepdims=True)
+    counts_pos = np.maximum(counts, 0.0)
+    to_out = counts_pos @ P
+    total = counts_pos.sum(axis=1, keepdims=True)
     tf = np.where(total > 1e-10, to_out / np.maximum(total, 1e-10), 1.0 / P.shape[1])
     return ends, tf
 
@@ -229,147 +227,6 @@ def _inm_fifo(ends, tf, alpha, supplies, flow_capacity):
         q_out = np.where(theta_out <= theta, Sigma, q_out + theta * phi_out)
 
     return q_in, q_out[:J]
-
-
-RL_INF = 1e15  # sentinel of an unreachable destination in the recursive logit route choice
-
-
-def rl_backtrack_penalty(ff_cost, link_from, link_to, dest_ids, n_nodes, alpha):
-    """Backtrack penalty of the recursive logit route choice, computed once from the free-flow costs.
-
-    pi[o, s] = alpha * max(0, phi[end(o), s] - phi[start(o), s]), where phi[n, s] is the shortest free-flow cost from node n to destination s (Dijkstra on the reversed network).
-    Links that move toward the destination have no penalty; every cycle whose potential is not constant has a positive total penalty.
-
-    Parameters
-    ----------
-    ff_cost : np.ndarray, (n_links,)
-        Free-flow link costs (s).
-    link_from, link_to : np.ndarray, (n_links,) int
-        Start and end node index of each link.
-    dest_ids : np.ndarray, (n_dests,) int
-        Node index of each destination.
-    n_nodes : int
-    alpha : float
-        Penalty coefficient.
-
-    Returns
-    -------
-    np.ndarray, (n_links, n_dests)
-        Penalty (s).
-        ``RL_INF`` for links whose end node cannot reach the destination.
-    """
-    # Cheapest link of each node pair (a sparse matrix would sum parallel links)
-    pair = link_from.astype(np.int64) * n_nodes + link_to
-    order = np.lexsort((ff_cost, pair))
-    first = np.r_[True, pair[order][1:] != pair[order][:-1]]
-    sel = order[first]
-    reversed_net = scipy.sparse.csr_matrix((ff_cost[sel], (link_to[sel], link_from[sel])), shape=(n_nodes, n_nodes))
-    phi = scipy.sparse.csgraph.dijkstra(reversed_net, indices=dest_ids).T  # (n_nodes, n_dests), inf if unreachable
-    phi[np.isinf(phi)] = RL_INF
-    pi = alpha * np.maximum(0.0, phi[link_to] - phi[link_from])
-    pi[phi[link_to] >= RL_INF] = RL_INF
-    return pi
-
-
-def rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max):
-    """Check that the recursive logit value function has a fixed point for every destination.
-
-    The weight matrix of destination s on the non-destination nodes is M[n, n'] = sum_{o: n -> n'} exp(-cost_eff[o, s] / tau).
-    A fixed point exists iff its spectral radius is below 1.
-    Destinations whose maximum row sum is at most ``rho_max`` pass directly (sufficient condition).
-    For the others, the Z-matrix A = I - M / rho_max is a nonsingular M-matrix, i.e. the spectral radius of M is below ``rho_max``, iff the solution x of A x = 1 exists and is nonnegative; this sparse solve replaces the eigenvalues.
-    The spectral radius is computed only for the error message of a destination that fails.
-
-    Parameters
-    ----------
-    cost_eff : np.ndarray, (n_links, n_dests)
-        Effective free-flow link costs (free-flow time + backtrack penalty).
-    link_from, link_to : np.ndarray, (n_links,) int
-    dest_ids : np.ndarray, (n_dests,) int
-    n_nodes : int
-    tau : float
-        Logit temperature (s), the inverse of the scale parameter mu.
-    rho_max : float
-        Safety margin on the spectral radius.
-
-    Raises
-    ------
-    ValueError
-        If the spectral radius of some destination exceeds ``rho_max``.
-    """
-    w = np.exp(-cost_eff / tau)  # (n_links, n_dests)
-    eye = scipy.sparse.identity(n_nodes, format="csc")
-    ones = np.ones(n_nodes)
-    for di, dest in enumerate(dest_ids):
-        wd = w[:, di].copy()
-        wd[link_from == dest] = 0.0  # no transitions out of the destination
-        if np.bincount(link_from, weights=wd, minlength=n_nodes).max() <= rho_max:
-            continue
-        M = scipy.sparse.csc_matrix((wd, (link_from, link_to)), shape=(n_nodes, n_nodes))  # parallel links are summed
-        x = scipy.sparse.linalg.spsolve(eye - M / rho_max, ones)  # NaN if singular
-        if np.all(x >= 0.0):
-            continue
-        rho = float(np.max(np.abs(np.linalg.eigvals(M.toarray()))))
-        if rho > rho_max:
-            raise ValueError(
-                f"duo_rl: the value function of destination node {int(dest)} has no fixed point within the safety margin "
-                f"(spectral radius {rho:.3f} > rl_rho_max={rho_max}). Raise logit_temperature or rl_alpha_dial.")
-
-
-def rl_route_prob_np(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, n_iter):
-    """Branching probabilities of the node-based recursive logit (NumPy reference).
-
-    Soft Bellman iteration of the value function V[n, s] = -tau * log sum_{o in out(n)} exp(-(cost_eff[o, s] + V[end(o), s]) / tau) from V = RL_INF (0 at the destination), ``n_iter`` times; then p[o, s] = softmax over out(start(o)) of -(cost_eff[o, s] + V[end(o), s]) / tau.
-    The reductions over the outlinks of each node run on a padded (node, slot) layout instead of ufunc.at scatters.
-
-    Parameters
-    ----------
-    cost_eff : np.ndarray, (n_links, n_dests)
-        Effective link costs (s).
-    link_from, link_to : np.ndarray, (n_links,) int
-    dest_ids : np.ndarray, (n_dests,) int
-    n_nodes : int
-    tau : float
-        Logit temperature (s).
-    n_iter : int
-        Number of soft Bellman iterations.
-
-    Returns
-    -------
-    np.ndarray, (n_links, n_dests)
-        Fraction of destination-s traffic at node start(o) that takes link o.
-    """
-    n_dests = len(dest_ids)
-    ar = np.arange(n_dests)
-    is_dest = np.zeros((n_nodes, n_dests), dtype=bool)
-    is_dest[dest_ids, ar] = True
-    V = np.where(is_dest, 0.0, RL_INF)
-
-    # Links sorted by start node: the reductions over the outlinks of each node are segment reductions
-    order = np.argsort(link_from, kind="stable")
-    n_out = np.bincount(link_from, minlength=n_nodes)
-    has_out = n_out > 0
-    starts = (np.cumsum(n_out) - n_out)[has_out]
-    reps = n_out[has_out]
-    c_sorted, to_sorted = cost_eff[order], link_to[order]
-
-    def node_logsumexp(V):
-        # m: max logit over the outlinks, z: sum of e = exp(logit - m); rows of m and z are the nodes with outlinks
-        L = -(c_sorted + V[to_sorted]) / tau
-        m = np.maximum.reduceat(L, starts, axis=0)
-        e = np.exp(L - np.repeat(m, reps, axis=0))
-        return m, np.add.reduceat(e, starts, axis=0), e
-
-    for _ in range(n_iter):
-        m, z, _ = node_logsumexp(V)
-        V_new = np.full((n_nodes, n_dests), RL_INF)  # nodes without outlinks stay unreachable
-        V_new[has_out] = np.minimum(-tau * (m + np.log(z)), RL_INF)
-        V = np.where(is_dest, 0.0, V_new)
-
-    _, z, e = node_logsumexp(V)
-    p = np.empty_like(e)
-    p[order] = e / np.repeat(z, reps, axis=0)
-    return p
 
 
 class Node:
@@ -606,7 +463,7 @@ class Node:
         s.absorbed_count += flow * s.absorption_ratio * s.W.DELTAT
 
     def _transfer_merge(s, t_index, demands, supplies):
-        """Merge node model.
+        """Merge node model with optional absorption.
         Uses mid-value formula for 2-link case.
 
         Parameters
@@ -620,9 +477,12 @@ class Node:
         """
         inlinks = list(s.inlinks.values())
         outlink = list(s.outlinks.values())[0]
+        pass_ratio = 1.0 - s.absorption_ratio
 
-        S = supplies[outlink]
-        S = min(S, s.flow_capacity)
+        if pass_ratio > 1e-10:
+            S = min(supplies[outlink] / pass_ratio, s.flow_capacity)
+        else:
+            S = s.flow_capacity
 
         Ds = [demands[l] for l in inlinks]
         total_D = sum(Ds)
@@ -630,7 +490,7 @@ class Node:
         if total_D <= S:
             for i, l in enumerate(inlinks):
                 l.outflow_rate = Ds[i]
-            outlink.inflow_rate = total_D
+            total_in = total_D
         else:
             priorities = [l.merge_priority for l in inlinks]
             total_p = sum(priorities)
@@ -645,7 +505,7 @@ class Node:
                 q2 = max(q2, 0)
                 inlinks[0].outflow_rate = q1
                 inlinks[1].outflow_rate = q2
-                outlink.inflow_rate = q1 + q2
+                total_in = q1 + q2
             else:
                 flows = []
                 for i in range(len(inlinks)):
@@ -660,11 +520,14 @@ class Node:
                             remaining -= extra
                 for i, l in enumerate(inlinks):
                     l.outflow_rate = max(flows[i], 0)
-                outlink.inflow_rate = sum(flows)
+                total_in = sum(l.outflow_rate for l in inlinks)
+
+        outlink.inflow_rate = total_in * pass_ratio
+        s.absorbed_count += total_in * s.absorption_ratio * s.W.DELTAT
 
     def _transfer_diverge(s, t_index, demands, supplies):
-        """Diverge node model.
-        Splits flow by diverge ratios.
+        """Diverge node model with optional absorption.
+        Splits pass-through flow by diverge ratios.
 
         Parameters
         ----------
@@ -677,12 +540,13 @@ class Node:
         """
         inlink = list(s.inlinks.values())[0]
         outlinks = list(s.outlinks.values())
+        pass_ratio = 1.0 - s.absorption_ratio
 
         D = demands[inlink]
         min_flow = D
         for outlink in outlinks:
-            beta = s.diverge_ratios.get(outlink.name, 0)
-            if beta > 0:
+            beta = s.diverge_ratios.get(outlink.name, 0) * pass_ratio
+            if beta > 1e-10:
                 min_flow = min(min_flow, supplies[outlink] / beta)
         if s.flow_capacity is not None:
             min_flow = min(min_flow, s.flow_capacity)
@@ -690,14 +554,15 @@ class Node:
 
         inlink.outflow_rate = flow
         for outlink in outlinks:
-            beta = s.diverge_ratios.get(outlink.name, 0)
+            beta = s.diverge_ratios.get(outlink.name, 0) * pass_ratio
             outlink.inflow_rate = beta * flow
+        s.absorbed_count += flow * s.absorption_ratio * s.W.DELTAT
 
     def build_turning_fraction_matrix(s):
-        """Build the I x J turning fraction matrix from user specification.
+        """Build the I x J turning fraction matrix from user specification or diverge ratios.
 
         Called by ``World.finalize_scenario()`` for general nodes.
-        If turning_fractions is not specified, defaults to equal split 1/J.
+        Uses ``turning_fractions`` when specified and ``auto_diverge=False``, otherwise ``diverge_ratios`` when populated, and defaults to equal split 1/J.
         """
         inlinks_list = list(s.inlinks.values())
         outlinks_list = list(s.outlinks.values())
@@ -706,7 +571,7 @@ class Node:
 
         B = [[0.0] * J for _ in range(I)]
 
-        if s._user_turning_fractions:
+        if s._user_turning_fractions and not s.W.AUTO_DIVERGE:
             in_idx = {l.name: i for i, l in enumerate(inlinks_list)}
             out_idx = {l.name: j for j, l in enumerate(outlinks_list)}
             for in_name, out_dict in s._user_turning_fractions.items():
@@ -717,6 +582,10 @@ class Node:
                     j = out_idx.get(out_name)
                     if j is not None:
                         B[i][j] = beta
+        elif s.diverge_ratios:
+            for i in range(I):
+                for j, outlink in enumerate(outlinks_list):
+                    B[i][j] = s.diverge_ratios.get(outlink.name, 0.0)
         else:
             equal_share = 1.0 / J if J > 0 else 0.0
             for i in range(I):
@@ -747,7 +616,8 @@ class Node:
         Delta = [demands[l] for l in inlinks_list]
         Sigma = [supplies[l] for l in outlinks_list]
         alpha = [l.merge_priority for l in inlinks_list]
-        B = s.turning_fraction_matrix
+        pass_ratio = 1.0 - s.absorption_ratio
+        B = [[b * pass_ratio for b in row] for row in s.turning_fraction_matrix]
 
         q_in = [0.0] * I
         q_out = [0.0] * J
@@ -808,6 +678,7 @@ class Node:
             link.outflow_rate = q_in[i]
         for j, link in enumerate(outlinks_list):
             link.inflow_rate = q_out[j]
+        s.absorbed_count += max(sum(q_in) - sum(q_out), 0.0) * s.W.DELTAT
 
     def __repr__(s):
         return f"<Node '{s.name}'>"
@@ -1369,29 +1240,11 @@ class World:
         If True, automatically compute diverge/absorption ratios from OD demand composition and shortest paths.
         If False (default), use ratios specified in addNode (diverge_ratio, absorption_ratio).
     route_choice : str or None, optional
-        "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default) or "duo_rl".
+        "fix", "aon", "duo", "duo_multipoint", or "duo_logit" (default).
         None is the same as "duo_logit".
-        "duo_rl" is the node-based recursive logit: at each node the outlinks are chosen by a logit on link cost + expected minimum cost (logsum) of the downstream node.
     logit_temperature : float, optional
-        Temperature (s) of the logit route choice ("duo_logit" and "duo_rl").
+        Temperature (s) of the logit route choice ("duo_logit").
         Default 60.
-    rl_alpha_dial : float, optional
-        "duo_rl" only.
-        Coefficient of the backtrack penalty alpha * max(0, phi[end] - phi[start]) added to the cost of each link, where phi is the free-flow shortest time to the destination.
-        Default 1.5.
-    rl_gamma_adj : float, optional
-        "duo_rl" only (JAX).
-        Damping factor of the adjoint iteration of the implicit gradient.
-        1 is the exact gradient at the fixed point.
-        Default 0.99.
-    rl_n_iter : int, optional
-        "duo_rl" only.
-        Number of soft Bellman iterations of the value function and of the adjoint iteration.
-        Default 50.
-    rl_rho_max : float, optional
-        "duo_rl" only.
-        Safety margin of the existence check of the value function: the spectral radius of the free-flow weight matrix of each destination must not exceed it.
-        Default 0.9.
     node_fifo : str, optional
         Per-destination allocation at nodes in the destination-aware modes ("aon", "duo", "duo_multipoint", "duo_logit").
         "fix" is a single-commodity model without destination classes, so the option has no effect there.
@@ -1425,7 +1278,6 @@ class World:
                  random_seed=None, auto_diverge=False,
                  route_choice="duo_logit", logit_temperature=60.0, node_fifo="strict",
                  duo_travel_time="average", fifo_segments=4,
-                 rl_alpha_dial=1.5, rl_gamma_adj=0.99, rl_n_iter=50, rl_rho_max=0.9,
                  **kwargs):
         if node_fifo not in ("strict", "coarse"):
             raise ValueError(f"node_fifo must be 'strict' or 'coarse', got {node_fifo!r}")
@@ -1441,15 +1293,13 @@ class World:
         s.TMAX = tmax
         s.REACTION_TIME = reaction_time
         s.AUTO_DIVERGE = auto_diverge
-        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default), "duo_rl"
+        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default)
         if route_choice is None:
             route_choice = "duo_logit"
+        if route_choice not in ("fix", "aon", "duo", "duo_multipoint", "duo_logit"):
+            raise ValueError(f"route_choice must be 'fix', 'aon', 'duo', 'duo_multipoint' or 'duo_logit', got {route_choice!r}")
         s.ROUTE_CHOICE = route_choice
         s.LOGIT_TEMPERATURE = logit_temperature
-        s.RL_ALPHA_DIAL = rl_alpha_dial
-        s.RL_GAMMA_ADJ = rl_gamma_adj
-        s.RL_N_ITER = int(rl_n_iter)
-        s.RL_RHO_MAX = rl_rho_max
         s.print_mode = print_mode
         s.save_mode = save_mode
 
@@ -1781,21 +1631,33 @@ class World:
                     node.diverge_ratios[outlink_name] = 1.0 / n_out
 
     def _register_demands_to_origins(s):
-        """Register demand entries to origin nodes' demand_table."""
+        """Register demand entries to origin nodes' demand_table.
+
+        Raises
+        ------
+        ValueError
+            If a demand originates from a node that has incoming links.
+        """
         for orig, dest, t_start, t_end, flow in s.demand_info:
             orig_node = s.NODES_NAME_DICT[orig]
+            if len(orig_node.inlinks) > 0:
+                raise ValueError(
+                    f"Demand origin node '{orig}' has incoming links ({list(orig_node.inlinks.keys())}); "
+                    f"demands from nodes with incoming links are not supported. "
+                    f"Create a dedicated origin node connected to '{orig}' via a connector link."
+                )
             orig_node.demand_table.append((t_start, t_end, flow))
 
     def finalize_scenario(s):
         """Finalize scenario setup before simulation.
 
         If deltat is None, automatically sets it to min(d_l/u_l) across all links.
-        Validates deltat constraint, initializes arrays, computes shortest paths, diverge/absorption ratios, and creates Analyzer.
+        Validates deltat constraint and demand origins, initializes arrays, computes shortest paths, diverge/absorption ratios, and creates Analyzer.
 
         Raises
         ------
         ValueError
-            If deltat exceeds d_l/u_l for any link.
+            If deltat exceeds d_l/u_l for any link, or if a demand originates from a node with incoming links.
         """
         if s.finalized:
             return
@@ -1823,11 +1685,6 @@ class World:
         for node in s.NODES:
             node.node_type()
 
-        # Build turning fraction matrices for general nodes
-        for node in s.NODES:
-            if node.node_type() == "general":
-                node.build_turning_fraction_matrix()
-
         # Shortest paths always computed (for free-flow travel time / delay)
         s._compute_shortest_paths()
 
@@ -1835,10 +1692,15 @@ class World:
             s._compute_diverge_and_absorption_ratios()
         else:
             s._apply_user_diverge_ratios()
+
+        # Build turning fraction matrices for general nodes (after diverge/absorption ratios)
+        for node in s.NODES:
+            if node.node_type() == "general":
+                node.build_turning_fraction_matrix()
         s._register_demands_to_origins()
 
         # DUO / AON initialization (per-destination tracking)
-        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
+        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
             # Sorted for a stable destination-axis ordering across runs.
             s._destinations = sorted(set(dest for _, dest, _, _, _ in s.demand_info))
             s._od_demands = {}  # {(orig, dest): [(t_start, t_end, flow)]}
@@ -1884,15 +1746,6 @@ class World:
             s._duo_link_from_idx = np.array([s._duo_node_idx[l.start_node.name] for l in s.LINKS], dtype=np.int32)
             s._duo_link_to_idx = np.array([s._duo_node_idx[l.end_node.name] for l in s.LINKS], dtype=np.int32)
             s._duo_dest_idx = {d: s._duo_node_idx[d] for d in s._destinations}
-
-            # duo_rl: backtrack penalty from the free-flow costs and existence check of the value function
-            if s.ROUTE_CHOICE == "duo_rl":
-                dest_ids = np.array([s._duo_dest_idx[d] for d in s._destinations], dtype=np.int32)
-                ff_cost = np.array([l.length / l.u for l in s.LINKS])
-                s._rl_pi = rl_backtrack_penalty(ff_cost, s._duo_link_from_idx, s._duo_link_to_idx, dest_ids, n_nodes, s.RL_ALPHA_DIAL)
-                s._rl_dest_ids = dest_ids
-                rl_check_existence(ff_cost[:, None] + s._rl_pi, s._duo_link_from_idx, s._duo_link_to_idx,
-                                   dest_ids, n_nodes, s.LOGIT_TEMPERATURE, s.RL_RHO_MAX)
 
             # Pre-compute link property arrays for vectorized travel time
             n_links = len(s.LINKS)
@@ -2034,7 +1887,7 @@ class World:
         if not s.finalized:
             s.finalize_scenario()
 
-        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
+        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
             s._exec_duo(duration_t)
             return
 
@@ -2124,7 +1977,7 @@ class World:
             Only returned when route_choice is "duo_logit".
         link_cost_arr : np.ndarray, shape (n_links,), float64
             Generalized link cost (travel time + toll).
-            Only returned when route_choice is "duo_logit" or "duo_rl".
+            Only returned when route_choice is "duo_logit".
         """
         if link_tt_arr is None:
             link_tt_arr = s._duo_link_tt(t_seconds)
@@ -2165,7 +2018,7 @@ class World:
             tree_arr[di] = prev_link_idx
             dist_arr[di] = dist
 
-        if s.ROUTE_CHOICE in ("duo_logit", "duo_rl"):
+        if s.ROUTE_CHOICE == "duo_logit":
             return tree_arr, dist_arr, link_cost_arr
         return tree_arr
 
@@ -2240,9 +2093,9 @@ class World:
 
         tree_arr = None  # (n_dests, n_nodes) int32
         dist_arr = None  # (n_dests, n_nodes) float, for duo_logit
-        link_cost_arr = None  # (n_links,) float, for duo_logit and duo_rl
+        link_cost_arr = None  # (n_links,) float, for duo_logit
         route_P = None  # per-node routing matrices (n_dests, n_out)
-        use_logit = s.ROUTE_CHOICE in ("duo_logit", "duo_rl")
+        use_logit = (s.ROUTE_CHOICE == "duo_logit")
         strict = (s.NODE_FIFO == "strict")
         tt_average = (s.DUO_TRAVEL_TIME == "average" and s.ROUTE_CHOICE != "aon")
 
@@ -2288,10 +2141,11 @@ class World:
                     n_out = len(outlink_ids[ni])
                     B = node.turning_fraction_matrix
                     agg_to_out = np.zeros(n_out)
+                    total = 0.0
                     for inlink in node._inlink_list:
-                        send_d = inlink._ca_d[:, T] - inlink._cd_d[:, T]
-                        agg_to_out += np.maximum(send_d, 0.0) @ P
-                    total = agg_to_out.sum()
+                        send_d = np.maximum(inlink._ca_d[:, T] - inlink._cd_d[:, T], 0.0)
+                        agg_to_out += send_d @ P
+                        total += send_d.sum()
                     if total > 1e-10:
                         ratios = agg_to_out / total
                     else:
@@ -2318,7 +2172,12 @@ class World:
                 if strict:
                     s._duo_transfer_fifo(node, T, demands, supplies, route_P[node_name_to_idx[node.name]])
                 else:
+                    prev_abs_cnt = node.absorbed_count
+                    prev_abs_rat = node.absorption_ratio
+                    node.absorption_ratio = 0.0
                     node.compute_transfer(T, demands, supplies)
+                    node.absorption_ratio = prev_abs_rat
+                    node.absorbed_count = prev_abs_cnt
 
             # Step 6: per-destination departures.
             # strict: FIFO from the cumulative curves, N_D^s(T+1) = N_U^s(tau) with N_U(tau) = N_D(T+1).
@@ -2398,22 +2257,17 @@ class World:
             A row is all zeros when the destination is unreachable from the node (hard routing).
         """
         route_P = []
-        if s.ROUTE_CHOICE == "duo_rl":
-            cost_eff = link_cost_arr[:, None] + s._rl_pi
-            p_rl = rl_route_prob_np(cost_eff, s._duo_link_from_idx, s._duo_link_to_idx, s._rl_dest_ids,
-                                    len(s.NODES), s.LOGIT_TEMPERATURE, s.RL_N_ITER)  # (n_links, n_dests)
         for ni, oids in enumerate(s._duo_node_outlink_ids):
             if not oids:
                 route_P.append(None)
                 continue
             oids_arr = np.asarray(oids)
-            if s.ROUTE_CHOICE == "duo_rl":
-                P = p_rl[oids_arr, :].T
-            elif s.ROUTE_CHOICE == "duo_logit":
+            if s.ROUTE_CHOICE == "duo_logit":
                 costs = link_cost_arr[oids_arr][None, :] + dist_arr[:, s._duo_link_to_idx[oids_arr]]
                 costs = costs - costs.min(axis=1, keepdims=True)
                 weights = np.exp(-costs / s.LOGIT_TEMPERATURE)
                 P = weights / weights.sum(axis=1, keepdims=True)
+                P[s._duo_dest_node_idxs == ni, :] = 0.0
             else:
                 P = (tree_arr[:, ni][:, None] == oids_arr[None, :]).astype(float)
             route_P.append(P)

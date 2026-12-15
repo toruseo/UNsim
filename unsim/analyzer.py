@@ -113,7 +113,7 @@ class Analyzer:
             s.trip_all += flow * (t_end - t_start)
 
         s.trip_completed = 0
-        if W.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
+        if W.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
             # DUO absorbs traffic via node.absorbed_count in step 7
             for node in W.NODES:
                 s.trip_completed += node.absorbed_count
@@ -122,7 +122,7 @@ class Analyzer:
                 if node.node_type() == "destination":
                     for inlink in node.inlinks.values():
                         s.trip_completed += inlink.cum_departure[-1]
-                elif node.absorption_ratio > 0:
+                elif node.absorption_ratio > 0 or node.absorbed_count > 1e-9:
                     s.trip_completed += node.absorbed_count
 
         s.total_travel_time = 0
@@ -603,10 +603,10 @@ class Analyzer:
 
     def network_average(s, figsize=(6, 6), left_handed=True,
                         minwidth=0.5, maxwidth=12, node_size=4,
-                        legend=True, show_labels=True):
+                        legend=True, show_labels=True, cmap="jet"):
         """Draw network with time-averaged traffic state.
 
-        Links are colored by delay ratio (jet) and sized by traffic volume.
+        Links are colored by delay ratio and sized by traffic volume.
 
         Parameters
         ----------
@@ -625,6 +625,9 @@ class Analyzer:
         show_labels : bool, optional
             Show node name labels.
             Default True.
+        cmap : str, optional
+            Matplotlib colormap name for the delay ratio.
+            Default "jet".
 
         Returns
         -------
@@ -635,7 +638,7 @@ class Analyzer:
         max_vol = df["traffic_volume"].max() if df["traffic_volume"].max() > 0 else 1
 
         fig, ax = plt.subplots(figsize=figsize)
-        cmap = plt.colormaps["jet"]
+        cmap = plt.colormaps[cmap]
 
         for _, row in df.iterrows():
             link = s.W.LINKS_NAME_DICT[row["link"]]

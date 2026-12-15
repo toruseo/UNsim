@@ -665,3 +665,204 @@ def test_inm_flow_conservation():
         total_in = PS.cum_departure[t] + PE.cum_departure[t] + PN.cum_departure[t]
         total_out = SN.cum_arrival[t] + SW.cum_arrival[t] + SS.cum_arrival[t]
         assert abs(total_in - total_out) < 1e-6
+
+
+# ================================================================
+# Absorption ratio on diverge, merge, and general nodes (fix mode)
+# ================================================================
+
+def _build_diverge_abs(auto_diverge=True, absorption_ratio=None, d1_cap=1.0, d2_cap=1.0):
+    """O -> M -> {D1, D2} with 200 veh each to M, D1, D2 (exact 1/3 absorption at M)."""
+    W = World(deltat=10, tmax=1200, print_mode=0, auto_diverge=auto_diverge,
+              route_choice="fix", duo_travel_time="instant")
+    W.addNode("O", 0, 0)
+    W.addNode("M", 1, 0, absorption_ratio=absorption_ratio)
+    W.addNode("D1", 2, 1)
+    W.addNode("D2", 2, -1)
+    W.addLink("OM", "O", "M", length=400, free_flow_speed=20, capacity=2.0)
+    W.addLink("MD1", "M", "D1", length=400, free_flow_speed=20, capacity=d1_cap)
+    W.addLink("MD2", "M", "D2", length=400, free_flow_speed=20, capacity=d2_cap)
+    W.adddemand("O", "M", 0, 400, 0.5)
+    W.adddemand("O", "D1", 0, 400, 0.5)
+    W.adddemand("O", "D2", 0, 400, 0.5)
+    return W
+
+
+def _build_merge_abs(auto_diverge=True, absorption_ratio=None, out_cap=1.0):
+    """{O1, O2} -> M -> D with 200 veh each to M and D from both origins (1/2 absorption at M)."""
+    W = World(deltat=10, tmax=1200, print_mode=0, auto_diverge=auto_diverge,
+              route_choice="fix", duo_travel_time="instant")
+    W.addNode("O1", 0, 1)
+    W.addNode("O2", 0, -1)
+    W.addNode("M", 1, 0, absorption_ratio=absorption_ratio)
+    W.addNode("D", 2, 0)
+    W.addLink("O1M", "O1", "M", length=400, free_flow_speed=20, capacity=1.5)
+    W.addLink("O2M", "O2", "M", length=400, free_flow_speed=20, capacity=1.5)
+    W.addLink("MD", "M", "D", length=400, free_flow_speed=20, capacity=out_cap)
+    W.adddemand("O1", "M", 0, 400, 0.25)
+    W.adddemand("O1", "D", 0, 400, 0.25)
+    W.adddemand("O2", "M", 0, 400, 0.25)
+    W.adddemand("O2", "D", 0, 400, 0.25)
+    return W
+
+
+def _build_general_abs(auto_diverge=True, absorption_ratio=None, d1_cap=1.0, d2_cap=1.0):
+    """{O1, O2} -> M -> {D1, D2} general node with 1/3 absorption and 1/3 to each outlink."""
+    W = World(deltat=10, tmax=1200, print_mode=0, auto_diverge=auto_diverge,
+              route_choice="fix", duo_travel_time="instant")
+    W.addNode("O1", 0, 1)
+    W.addNode("O2", 0, -1)
+    W.addNode("M", 1, 0, absorption_ratio=absorption_ratio)
+    W.addNode("D1", 2, 1)
+    W.addNode("D2", 2, -1)
+    W.addLink("O1M", "O1", "M", length=400, free_flow_speed=20, capacity=1.5)
+    W.addLink("O2M", "O2", "M", length=400, free_flow_speed=20, capacity=1.5)
+    W.addLink("MD1", "M", "D1", length=400, free_flow_speed=20, capacity=d1_cap)
+    W.addLink("MD2", "M", "D2", length=400, free_flow_speed=20, capacity=d2_cap)
+    for orig in ("O1", "O2"):
+        W.adddemand(orig, "M", 0, 400, 0.25)
+        W.adddemand(orig, "D1", 0, 400, 0.25)
+        W.adddemand(orig, "D2", 0, 400, 0.25)
+    return W
+
+
+def test_absorption_diverge_auto_and_congested():
+    """Diverge node absorbs 1/3 of flow (200 veh at M, D1, D2) and scales outlink supply by pass_ratio."""
+    W = _build_diverge_abs(auto_diverge=True)
+    W.exec_simulation()
+    W.analyzer.basic_analysis()
+    assert abs(W.get_node("M").absorption_ratio - 1.0 / 3.0) < 1e-12
+    assert abs(W.get_node("M").absorbed_count - 200.0) < 1e-6
+    assert abs(W.get_node("D1").absorbed_count - 200.0) < 1e-6
+    assert abs(W.get_node("D2").absorbed_count - 200.0) < 1e-6
+    assert abs(W.analyzer.trip_completed - 600.0) < 1e-6
+
+    # Congested: cap(MD1) = 0.25 caps total outflow of OM at 0.25 / (1/3) = 0.75 veh/s (not 0.25 / 0.5 = 0.5)
+    Wc = _build_diverge_abs(auto_diverge=True, d1_cap=0.25, d2_cap=1.0)
+    Wc.exec_simulation()
+    assert equal_tolerance(_avg_outflow(Wc.get_link("OM"), 100, 400), 0.75)
+    assert equal_tolerance(_avg_inflow(Wc.get_link("MD1"), 100, 400), 0.25)
+    assert equal_tolerance(_avg_inflow(Wc.get_link("MD2"), 100, 400), 0.25)
+
+    # Full absorption (absorption_ratio=1.0) on diverge node: unconstrained by zero-capacity outlinks
+    Wf = _build_diverge_abs(auto_diverge=False, absorption_ratio=1.0, d1_cap=0.05, d2_cap=0.05)
+    Wf.exec_simulation()
+    assert abs(Wf.get_node("M").absorbed_count - 600.0) < 1e-6
+    assert Wf.get_link("MD1").cum_arrival[-1] < 1e-9
+    assert Wf.get_link("MD2").cum_arrival[-1] < 1e-9
+
+
+def test_absorption_merge_auto_and_congested():
+    """Merge node absorbs 1/2 of flow (200 veh at M, 200 veh at D) and expands effective merge supply by 1/pass_ratio."""
+    W = _build_merge_abs(auto_diverge=True)
+    W.exec_simulation()
+    W.analyzer.basic_analysis()
+    assert abs(W.get_node("M").absorption_ratio - 0.5) < 1e-12
+    assert abs(W.get_node("M").absorbed_count - 200.0) < 1e-6
+    assert abs(W.get_node("D").absorbed_count - 200.0) < 1e-6
+    assert abs(W.analyzer.trip_completed - 400.0) < 1e-6
+
+    # Congested: cap(MD) = 0.3 with pass_ratio = 0.5 allows total merge outflow 0.6 veh/s (0.3 each inlink)
+    Wc = _build_merge_abs(auto_diverge=True, out_cap=0.3)
+    Wc.exec_simulation()
+    assert equal_tolerance(_avg_outflow(Wc.get_link("O1M"), 100, 400), 0.3)
+    assert equal_tolerance(_avg_outflow(Wc.get_link("O2M"), 100, 400), 0.3)
+    assert equal_tolerance(_avg_inflow(Wc.get_link("MD"), 100, 400), 0.3)
+
+    # Full absorption (absorption_ratio=1.0): unconstrained by outlink capacity
+    Wf = _build_merge_abs(auto_diverge=False, absorption_ratio=1.0, out_cap=0.05)
+    Wf.exec_simulation()
+    assert abs(Wf.get_node("M").absorbed_count - 400.0) < 1e-6
+    assert Wf.get_link("MD").cum_arrival[-1] < 1e-9
+
+
+def test_absorption_general_auto_and_congested():
+    """General node applies auto_diverge ratios and absorption_ratio in INM and records absorbed_count."""
+    W = _build_general_abs(auto_diverge=True)
+    W.exec_simulation()
+    W.analyzer.basic_analysis()
+    assert abs(W.get_node("M").absorption_ratio - 1.0 / 3.0) < 1e-12
+    assert abs(W.get_node("M").absorbed_count - 200.0) < 1e-6
+    assert abs(W.get_node("D1").absorbed_count - 200.0) < 1e-6
+    assert abs(W.get_node("D2").absorbed_count - 200.0) < 1e-6
+    assert abs(W.analyzer.trip_completed - 600.0) < 1e-6
+
+    # Congested: cap(MD1) = 0.3 with B_eff = 1/3 caps total outflow at 0.9 veh/s (0.45 each inlink)
+    Wc = _build_general_abs(auto_diverge=True, d1_cap=0.3, d2_cap=1.0)
+    Wc.exec_simulation()
+    assert equal_tolerance(_avg_outflow(Wc.get_link("O1M"), 100, 400), 0.45)
+    assert equal_tolerance(_avg_outflow(Wc.get_link("O2M"), 100, 400), 0.45)
+    assert equal_tolerance(_avg_inflow(Wc.get_link("MD1"), 100, 400), 0.3)
+
+    # Full absorption (absorption_ratio=1.0): unconstrained by outlink capacity
+    Wf = _build_general_abs(auto_diverge=False, absorption_ratio=1.0, d1_cap=0.05, d2_cap=0.05)
+    Wf.exec_simulation()
+    assert abs(Wf.get_node("M").absorbed_count - 600.0) < 1e-6
+    assert Wf.get_link("MD1").cum_arrival[-1] < 1e-9
+    assert Wf.get_link("MD2").cum_arrival[-1] < 1e-9
+
+
+@pytest.mark.parametrize("kind", ["diverge", "merge", "general"])
+def test_absorption_jax_matches_python_and_grad(kind):
+    """JAX simulate() matches Python for absorption on diverge/merge/general nodes and AD wrt absorption_ratio matches FD."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from unsim.unsim_diff import world_to_jax, simulate, total_travel_time
+
+    if kind == "diverge":
+        W = _build_diverge_abs(auto_diverge=True, d1_cap=0.25, d2_cap=1.0)
+    elif kind == "merge":
+        W = _build_merge_abs(auto_diverge=True, out_cap=0.3)
+    else:
+        W = _build_general_abs(auto_diverge=True, d1_cap=0.3, d2_cap=1.0)
+
+    params, config = world_to_jax(W)
+    state_jax = simulate(params, config, differentiable=False)
+    W.exec_simulation()
+    ca_py = np.stack([l.cum_arrival for l in W.LINKS])
+    cd_py = np.stack([l.cum_departure for l in W.LINKS])
+    abs_py = np.array([n.absorbed_count for n in W.NODES])
+    np.testing.assert_allclose(np.asarray(state_jax.cum_arrival), ca_py, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(state_jax.cum_departure), cd_py, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(state_jax.absorbed_count), abs_py, atol=1e-2)
+
+    mid_id = W.get_node("M").id
+
+    def loss(a):
+        ar = params.absorption_ratio.at[mid_id].set(a)
+        return total_travel_time(simulate(params._replace(absorption_ratio=ar), config, differentiable=True), config)
+
+    a0 = jnp.float32(W.get_node("M").absorption_ratio)
+    g_ad = float(jax.grad(loss)(a0))
+    h = 1e-3
+    g_fd = (float(loss(a0 + h)) - float(loss(a0 - h))) / (2 * h)
+    assert abs(g_fd) > 10.0
+    assert abs(g_ad - g_fd) < 0.02 * abs(g_fd)
+
+
+@pytest.mark.parametrize("route_choice", ["fix", "duo_logit"])
+def test_demand_from_node_with_inlinks_raises(route_choice):
+    """Adding demand from a node with incoming links raises ValueError recommending a connector link."""
+    W = World(deltat=10, tmax=300, print_mode=0, route_choice=route_choice)
+    W.addNode("O", 0, 0)
+    W.addNode("M", 1, 0)
+    W.addNode("D", 2, 0)
+    W.addLink("OM", "O", "M", length=400, free_flow_speed=20, capacity=1.0)
+    W.addLink("MD", "M", "D", length=400, free_flow_speed=20, capacity=1.0)
+    W.adddemand("M", "D", 0, 100, 0.2)
+    with pytest.raises(ValueError, match="connector link"):
+        W.finalize_scenario()
+
+    # Same error via world_to_jax when JAX is available
+    jax = pytest.importorskip("jax")
+    from unsim.unsim_diff import world_to_jax
+    _ = jax
+    W2 = World(deltat=10, tmax=300, print_mode=0, route_choice=route_choice)
+    W2.addNode("O", 0, 0)
+    W2.addNode("M", 1, 0)
+    W2.addNode("D", 2, 0)
+    W2.addLink("OM", "O", "M", length=400, free_flow_speed=20, capacity=1.0)
+    W2.addLink("MD", "M", "D", length=400, free_flow_speed=20, capacity=1.0)
+    W2.adddemand("M", "D", 0, 100, 0.2)
+    with pytest.raises(ValueError, match="connector link"):
+        world_to_jax(W2)
