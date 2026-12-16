@@ -16,7 +16,7 @@
 
 - Simple, lightweight, and easy-to-use Python implementation of modern standard models of dynamic network traffic flow
 - An end-to-end differentiable simulation using JAX
-- Lightning-fast JAX mode mode with a GPU: 0.3 sec for forward simulation on the Chicago-Sketch dataset (2500 links, 1 million vehicles, 3 hours), and 1.5 sec for backward differentiation, with 2GB VRAM (on RTX 5060 Ti).
+- GPU-accelerated simulation: 0.2 sec for forward simulation on the Chicago-Sketch dataset (2500 links, 1 million vehicles, 3 hours), and 1 sec for backward differentiation, with 9GB VRAM (on RTX 5060 Ti).
 - The basic features and syntax are almost identical to those of the [UXsim](https://github.com/toruseo/UXsim) traffic flow simulator
 
 ## Simulation Examples
