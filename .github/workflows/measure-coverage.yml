@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   coverage:
     runs-on: ubuntu-latest
@@ -20,14 +24,31 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
           pip install numpy pandas matplotlib pillow pytest pytest-xdist pytest-cov jax[cpu]
 
-      - name: Run tests with coverage
+      - name: Get JAX version
+        id: jax-ver
         run: |
-          python -m pytest -n auto tests/ --cov=unsim --cov-branch --cov-report=xml --cov-report=term
+          echo "version=$(python -c 'import jax, jaxlib; print(f"{jax.__version__}-{jaxlib.__version__}")')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache JAX compilation
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/jax_compilation_cache
+          key: jax-cpu-${{ runner.os }}-py312-${{ steps.jax-ver.outputs.version }}-${{ hashFiles('unsim/**/*.py', 'tests/**/*.py') }}
+          restore-keys: |
+            jax-cpu-${{ runner.os }}-py312-${{ steps.jax-ver.outputs.version }}-
+
+      - name: Run tests with coverage
+        env:
+          JAX_COMPILATION_CACHE_DIR: ${{ runner.temp }}/jax_compilation_cache
+        run: |
+          mkdir -p "$JAX_COMPILATION_CACHE_DIR"
+          python -m pytest -n auto --dist worksteal tests/ --cov=unsim --cov-branch --cov-report=xml --cov-report=term
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v7
