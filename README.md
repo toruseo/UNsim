@@ -3,6 +3,7 @@
 # UNsim: Python/JAX traffic simulator with AutoDiff
 
 [![PyPi](https://img.shields.io/pypi/v/unsim.svg)](https://pypi.python.org/pypi/unsim)
+[![codecov](https://codecov.io/gh/toruseo/UNsim/graph/badge.svg?token=L753CHTXE9)](https://codecov.io/gh/toruseo/UNsim)
 [![arXiv](https://img.shields.io/badge/arXiv-2604.11380-b31b1b.svg)](https://doi.org/10.48550/arXiv.2604.11380)
 [![Jupyter](https://img.shields.io/badge/Jupyter_notebook-tutorial-orange)](https://github.com/toruseo/UNsim/blob/main/examples/demo01_basic_tutorial.ipynb)
 [![docs](https://img.shields.io/badge/docs-partially_available-aqua)](https://toruseo.github.io/UNsim)
@@ -15,7 +16,7 @@
 
 - Simple, lightweight, and easy-to-use Python implementation of modern standard models of dynamic network traffic flow
 - An end-to-end differentiable simulation using JAX
-- Lightning-fast JAX mode mode with a GPU: 0.3 sec for forward simulation on the Chicago-Sketch dataset (2500 links, 1 million vehicles, 3 hours), and 1.5 sec for backward differentiation, with 2GB VRAM (on RTX 5060 Ti).
+- GPU-accelerated simulation: 0.2 sec for forward simulation on the Chicago-Sketch dataset (2500 links, 1 million vehicles, 3 hours), and 1 sec for backward differentiation, with 9GB VRAM (on RTX 5060 Ti).
 - The basic features and syntax are almost identical to those of the [UXsim](https://github.com/toruseo/UXsim) traffic flow simulator
 
 ## Simulation Examples
@@ -134,4 +135,4 @@ If you use the code, please cite the arXiv article:
 ## Related Links
 
 - [Toru Seo (Author)](https://toruseo.jp/index_en.html)
-- [Seo Laboratory, Institute of Science Tokyo](http://seo.cv.ens.titech.ac.jp/en/)
+- [Seo Laboratory, Institute of Science Tokyo](https://toruseo.jp/lab/en/)
