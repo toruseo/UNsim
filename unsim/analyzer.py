@@ -113,8 +113,8 @@ class Analyzer:
             s.trip_all += flow * (t_end - t_start)
 
         s.trip_completed = 0
-        if W.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
-            # DUO absorbs traffic via node.absorbed_count in step 7
+        if W.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon", "path"):
+            # DUO and path modes absorb traffic via node.absorbed_count in step 7
             for node in W.NODES:
                 s.trip_completed += node.absorbed_count
         else:
@@ -142,11 +142,22 @@ class Analyzer:
 
         total_ff_tt = 0
         total_demand = 0
-        for orig_name, dest_name, t_start, t_end, flow in W.demand_info:
-            vol = flow * (t_end - t_start)
-            ff_tt = W._get_free_flow_travel_time(orig_name, dest_name)
-            total_ff_tt += ff_tt * vol
-            total_demand += vol
+        if W.ROUTE_CHOICE == "path":
+            for idx, (orig_name, dest_name, t_start, t_end, flow) in enumerate(W.demand_info):
+                vol = flow * (t_end - t_start)
+                d = W.DEMANDS[idx] if idx < len(W.DEMANDS) else None
+                if d is not None and d.path is not None:
+                    ff_tt = sum(W.LINKS_NAME_DICT[ln].length / W.LINKS_NAME_DICT[ln].u for ln in d.path)
+                else:
+                    ff_tt = W._get_free_flow_travel_time(orig_name, dest_name)
+                total_ff_tt += ff_tt * vol
+                total_demand += vol
+        else:
+            for orig_name, dest_name, t_start, t_end, flow in W.demand_info:
+                vol = flow * (t_end - t_start)
+                ff_tt = W._get_free_flow_travel_time(orig_name, dest_name)
+                total_ff_tt += ff_tt * vol
+                total_demand += vol
         if total_demand > 0:
             avg_ff_tt = total_ff_tt / total_demand
         else:

@@ -294,6 +294,18 @@ class TestCompilation:
         toll_ref = M.parameter("link1", "toll")
         assert toll_ref.shape == (int(M.raw.config.n_toll_steps),)
 
+    def test_duo_rl_compiles_runs_and_differentiates(self):
+        W = build_merge_world()
+        W.ROUTE_CHOICE = "duo_rl"
+        M = W.compile(backend="jax")
+        assert M.raw.config.use_rl
+        assert M.raw.config.rl_pi.shape == (3, 1)
+        R = M.run()
+        assert float(R.metrics.total_travel_time()) > 0.0
+        u1 = M.parameter("link1", "free_flow_speed")
+        _, grad = M.objective(lambda R: R.metrics.total_travel_time()).value_and_gradient(wrt=[u1])
+        assert np.isfinite(float(grad[u1]))
+
     def test_parameter_ref_equality(self):
         M = build_merge_world().compile(backend="jax")
         r1 = M.parameter("link1", "free_flow_speed")
@@ -509,6 +521,41 @@ class TestExplain:
         assert "derived quantities: backward_wave_speed, capacity" in text
         assert "active interval: [0, 1000)" in text
         assert "gradient through discrete shortest-path index: no" in text
+
+    @pytest.mark.parametrize("rc", ["duo_logit", "duo_rl"])
+    def test_explain_shows_logit_scale(self, rc):
+        W = build_merge_world()
+        W.ROUTE_CHOICE = rc
+        W.set_logit_scale(0.025)
+        M = W.compile(backend="jax")
+        text = M.objective(lambda R: R.metrics.total_travel_time()).explain()
+        assert "logit_scale: 0.025 1/s" in text
+        assert "temperature:" not in text
+
+    def test_od_view_logit_scale_and_temperature_compat(self):
+        import warnings
+        W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="duo_logit", logit_scale=1/60)
+        W.addNode("orig", 0, 0)
+        W.addNode("dest", 2, 0)
+        W.addLink("fast", "orig", "dest", length=1000, free_flow_speed=20)
+        W.addLink("slow", "orig", "dest", length=1000, free_flow_speed=10)
+        W.adddemand("orig", "dest", 0, 500, 0.2)
+        M = W.compile(backend="jax")
+        R = M.run()
+
+        for method in ("soft", "logsum"):
+            with warnings.catch_warnings(record=True) as rec:
+                warnings.simplefilter("always")
+                v_scale = float(R.od("orig", "dest").travel_time(100.0, method=method, logit_scale=0.05))
+            assert len(rec) == 0
+
+            with pytest.warns(UserWarning, match="logit_scale"):
+                v_temp = float(R.od("orig", "dest").travel_time(100.0, method=method, temperature=20))
+            assert v_temp == pytest.approx(v_scale, rel=1e-6)
+
+            with pytest.warns(UserWarning, match="logit_scale"):
+                v_both = float(R.od("orig", "dest").travel_time(100.0, method=method, logit_scale=0.005, temperature=20.0))
+            assert v_both == pytest.approx(v_scale, rel=1e-6)
 
 
 if __name__ == "__main__":

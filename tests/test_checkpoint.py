@@ -138,6 +138,68 @@ class TestSimulateDuoCheckpoint:
                            np.array(grad.od_demand_rate), atol=1e-4)
 
 
+def make_logit_world():
+    """2-route network with a bottleneck and a second destination at an intermediate node, for duo_logit with strict FIFO and average travel times.
+
+    125 timesteps: 12 route update intervals of 10 steps and 5 remaining steps.
+    """
+    W = World(name="", deltat=30, tmax=3750, print_mode=0, route_choice="duo_logit", logit_scale=1/60)
+    W.addNode("orig", 0, 0)
+    W.addNode("mid1", 0.5, 0)
+    W.addNode("mid2", 0.5, 1)
+    W.addNode("dest", 1, 1)
+    W.addLink("l1", "orig", "mid1", length=1000, free_flow_speed=20, jam_density=0.2)
+    W.addLink("l2", "orig", "mid2", length=1500, free_flow_speed=20, jam_density=0.2)
+    W.addLink("l3", "mid1", "dest", length=1000, free_flow_speed=10, jam_density=0.2)
+    W.addLink("l4", "mid2", "dest", length=1000, free_flow_speed=20, jam_density=0.2, capacity=0.25)
+    W.adddemand("orig", "dest", 0, 1500, 0.6)
+    W.adddemand("orig", "mid1", 300, 1200, 0.1)
+    return W
+
+
+def rel_diff(a, b):
+    """L2 norm of a - b relative to that of b."""
+    return float(np.linalg.norm(np.asarray(a) - np.asarray(b)) / np.linalg.norm(np.asarray(b)))
+
+
+class TestSimulateDuoLogitCheckpoint:
+    """simulate_duo() with duo_logit and strict FIFO gives the same results with and without checkpoint_every."""
+
+    @pytest.fixture(autouse=True, scope="class")
+    def setup(self, request):
+        """Build the scenario and the weights of the loss."""
+        cls = request.cls
+        cls.params, cls.config = world_to_jax(make_logit_world())
+        rng = np.random.default_rng(0)
+        cls.weights = jnp.asarray(rng.uniform(size=(cls.config.n_links, cls.config.n_dests, 1)), dtype=jnp.float32)
+        cls.direction = jnp.asarray(rng.normal(size=cls.params.toll.shape), dtype=jnp.float32)
+
+    def loss(self, params, ce):
+        """TTT plus terms on every other output: per-destination cumulative counts and the final queues and absorbed counts."""
+        state = simulate_duo(params, self.config, checkpoint_every=ce)
+        return (total_travel_time(state, self.config) + jnp.sum(self.weights * (state.cum_arrival_d + 2 * state.cum_departure_d))
+                + 10 * jnp.sum(state.demand_queue) + 10 * jnp.sum(state.absorbed_count))
+
+    # Segments inside a route update interval (3), one interval per segment (10), two intervals per segment and remaining intervals (25, rounded down to 20).
+    @pytest.mark.parametrize("ce", [3, 10, 25])
+    def test_value_and_grad_match(self, ce):
+        evaluate = jax.jit(jax.value_and_grad(self.loss), static_argnums=1)
+        ref, g_ref = evaluate(self.params, None)
+        value, g = evaluate(self.params, ce)
+        np.testing.assert_allclose(value, ref, rtol=1e-6)
+        for name in ("u", "kappa", "q_star", "toll", "od_demand_rate"):
+            assert np.linalg.norm(getattr(g_ref, name)) > 0
+            assert rel_diff(getattr(g, name), getattr(g_ref, name)) < 1e-4, name
+
+    def test_second_order_matches(self):
+        """The Hessian-vector product with respect to the tolls is the same."""
+        hvp = jax.jit(lambda toll, ce: jax.jvp(
+            lambda x: jax.grad(lambda t: self.loss(self.params._replace(toll=t), ce))(x), (toll,), (self.direction,))[1], static_argnums=1)
+        ref = hvp(self.params.toll, None)
+        assert np.linalg.norm(ref) > 0
+        assert rel_diff(hvp(self.params.toll, 10), ref) < 1e-3
+
+
 class TestCheckpointUnderJit:
     """checkpoint_every works under jax.jit with static argument."""
 

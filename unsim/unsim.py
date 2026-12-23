@@ -2,12 +2,81 @@
 UNsim: Network Link Transmission Model (LTM) simulator.
 """
 
+import warnings
 import numpy as np
+import scipy.sparse
+import scipy.sparse.csgraph
+import scipy.sparse.linalg
 from bisect import bisect_right
 from collections import defaultdict
 from heapq import heappush, heappop
 
 from .analyzer import Analyzer
+
+
+def _logit_scale_to_tau(logit_scale, name="logit_scale"):
+    """Convert a positive logit scale parameter (1/s) to internal temperature tau (s).
+
+    Parameters
+    ----------
+    logit_scale : float or int
+        Logit scale parameter (1/s).
+    name : str, optional
+        Parameter name for error messages.
+
+    Returns
+    -------
+    float
+        Internal inverse scale 1 / logit_scale (s).
+    """
+    if isinstance(logit_scale, (bool, np.bool_)) or not isinstance(logit_scale, (int, float, np.integer, np.floating)):
+        raise TypeError(f"{name} must be a float or int, got {type(logit_scale).__name__}")
+    scale = float(logit_scale)
+    if not (0.0 < scale < np.inf):
+        raise ValueError(f"{name} must be finite and positive, got {logit_scale!r}")
+    return 1.0 / scale
+
+
+def _resolve_logit_temperature(logit_scale, logit_temperature,
+                               scale_name="logit_scale", temp_name="logit_temperature", stacklevel=3):
+    """Resolve logit_scale and backward-compatible logit_temperature into internal tau (s).
+
+    When ``logit_temperature`` is not None, it takes precedence with a warning.
+
+    Parameters
+    ----------
+    logit_scale : float or int
+        Logit scale parameter (1/s).
+    logit_temperature : float, int, or None
+        Deprecated inverse scale parameter (s).
+    scale_name : str, optional
+        Scale parameter name for messages.
+    temp_name : str, optional
+        Temperature parameter name for messages.
+    stacklevel : int, optional
+        Warning stacklevel.
+
+    Returns
+    -------
+    float
+        Internal inverse scale tau (s).
+    """
+    if logit_temperature is not None:
+        if isinstance(logit_temperature, (bool, np.bool_)) or not isinstance(
+            logit_temperature, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(f"{temp_name} must be a float or int, got {type(logit_temperature).__name__}")
+        tau = float(logit_temperature)
+        if not (0.0 < tau < np.inf):
+            raise ValueError(f"{temp_name} must be finite and positive, got {logit_temperature!r}")
+        warnings.warn(
+            f"{temp_name} is deprecated and kept only for backward compatibility; "
+            f"use {scale_name} (= 1 / {temp_name}) instead.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+        return tau
+    return _logit_scale_to_tau(logit_scale, name=scale_name)
 
 
 def equal_tolerance(val, check, rel_tol=0.1, abs_tol=0.0):
@@ -227,6 +296,148 @@ def _inm_fifo(ends, tf, alpha, supplies, flow_capacity):
         q_out = np.where(theta_out <= theta, Sigma, q_out + theta * phi_out)
 
     return q_in, q_out[:J]
+
+
+RL_INF = 1e15  # sentinel of an unreachable destination in the recursive logit route choice
+
+
+def rl_backtrack_penalty(ff_cost, link_from, link_to, dest_ids, n_nodes, alpha):
+    """Backtrack penalty of the recursive logit route choice, computed once from the free-flow costs.
+
+    pi[o, s] = alpha * max(0, phi[end(o), s] - phi[start(o), s]), where phi[n, s] is the shortest free-flow cost from node n to destination s (Dijkstra on the reversed network).
+    Links that move toward the destination have no penalty; every cycle whose potential is not constant has a positive total penalty.
+
+    Parameters
+    ----------
+    ff_cost : np.ndarray, (n_links,)
+        Free-flow link costs (s).
+    link_from, link_to : np.ndarray, (n_links,) int
+        Start and end node index of each link.
+    dest_ids : np.ndarray, (n_dests,) int
+        Node index of each destination.
+    n_nodes : int
+    alpha : float
+        Penalty coefficient.
+
+    Returns
+    -------
+    np.ndarray, (n_links, n_dests)
+        Penalty (s).
+        ``RL_INF`` for links whose end node cannot reach the destination.
+    """
+    # Cheapest link of each node pair (a sparse matrix would sum parallel links)
+    pair = link_from.astype(np.int64) * n_nodes + link_to
+    order = np.lexsort((ff_cost, pair))
+    first = np.r_[True, pair[order][1:] != pair[order][:-1]]
+    sel = order[first]
+    reversed_net = scipy.sparse.csr_matrix((ff_cost[sel], (link_to[sel], link_from[sel])), shape=(n_nodes, n_nodes))
+    phi = scipy.sparse.csgraph.dijkstra(reversed_net, indices=dest_ids).T  # (n_nodes, n_dests), inf if unreachable
+    phi[np.isinf(phi)] = RL_INF
+    pi = alpha * np.maximum(0.0, phi[link_to] - phi[link_from])
+    pi[phi[link_to] >= RL_INF] = RL_INF
+    return pi
+
+
+def rl_check_existence(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, rho_max):
+    """Check that the recursive logit value function has a fixed point for every destination.
+
+    The weight matrix of destination s on the non-destination nodes is M[n, n'] = sum_{o: n -> n'} exp(-cost_eff[o, s] / tau).
+    A fixed point exists iff its spectral radius is below 1.
+    Destinations whose maximum row sum is at most ``rho_max`` pass directly (sufficient condition).
+    For the others, the Z-matrix A = I - M / rho_max is a nonsingular M-matrix, i.e. the spectral radius of M is below ``rho_max``, iff the solution x of A x = 1 exists and is nonnegative; this sparse solve replaces the eigenvalues.
+    The spectral radius is computed only for the error message of a destination that fails.
+
+    Parameters
+    ----------
+    cost_eff : np.ndarray, (n_links, n_dests)
+        Effective free-flow link costs (free-flow time + backtrack penalty).
+    link_from, link_to : np.ndarray, (n_links,) int
+    dest_ids : np.ndarray, (n_dests,) int
+    n_nodes : int
+    tau : float
+        Inverse of the logit scale parameter (s), i.e. ``1 / logit_scale``.
+    rho_max : float
+        Safety margin on the spectral radius.
+
+    Raises
+    ------
+    ValueError
+        If the spectral radius of some destination exceeds ``rho_max``.
+    """
+    w = np.exp(-cost_eff / tau)  # (n_links, n_dests)
+    eye = scipy.sparse.identity(n_nodes, format="csc")
+    ones = np.ones(n_nodes)
+    for di, dest in enumerate(dest_ids):
+        wd = w[:, di].copy()
+        wd[link_from == dest] = 0.0  # no transitions out of the destination
+        if np.bincount(link_from, weights=wd, minlength=n_nodes).max() <= rho_max:
+            continue
+        M = scipy.sparse.csc_matrix((wd, (link_from, link_to)), shape=(n_nodes, n_nodes))  # parallel links are summed
+        x = scipy.sparse.linalg.spsolve(eye - M / rho_max, ones)  # NaN if singular
+        if np.all(x >= 0.0):
+            continue
+        rho = float(np.max(np.abs(np.linalg.eigvals(M.toarray()))))
+        if rho > rho_max:
+            raise ValueError(
+                f"duo_rl: the value function of destination node {int(dest)} has no fixed point within the safety margin "
+                f"(spectral radius {rho:.3f} > rl_rho_max={rho_max}). Raise logit_scale or rl_alpha_dial.")
+
+
+def rl_route_prob_np(cost_eff, link_from, link_to, dest_ids, n_nodes, tau, n_iter):
+    """Branching probabilities of the node-based recursive logit (NumPy reference).
+
+    Soft Bellman iteration of the value function V[n, s] = -tau * log sum_{o in out(n)} exp(-(cost_eff[o, s] + V[end(o), s]) / tau) from V = RL_INF (0 at the destination), ``n_iter`` times; then p[o, s] = softmax over out(start(o)) of -(cost_eff[o, s] + V[end(o), s]) / tau.
+    The reductions over the outlinks of each node run on a padded (node, slot) layout instead of ufunc.at scatters.
+
+    Parameters
+    ----------
+    cost_eff : np.ndarray, (n_links, n_dests)
+        Effective link costs (s).
+    link_from, link_to : np.ndarray, (n_links,) int
+    dest_ids : np.ndarray, (n_dests,) int
+    n_nodes : int
+    tau : float
+        Logit temperature (s).
+    n_iter : int
+        Number of soft Bellman iterations.
+
+    Returns
+    -------
+    np.ndarray, (n_links, n_dests)
+        Fraction of destination-s traffic at node start(o) that takes link o.
+    """
+    n_dests = len(dest_ids)
+    ar = np.arange(n_dests)
+    is_dest = np.zeros((n_nodes, n_dests), dtype=bool)
+    is_dest[dest_ids, ar] = True
+    V = np.where(is_dest, 0.0, RL_INF)
+
+    # Links sorted by start node: the reductions over the outlinks of each node are segment reductions
+    order = np.argsort(link_from, kind="stable")
+    n_out = np.bincount(link_from, minlength=n_nodes)
+    has_out = n_out > 0
+    starts = (np.cumsum(n_out) - n_out)[has_out]
+    reps = n_out[has_out]
+    c_sorted, to_sorted = cost_eff[order], link_to[order]
+
+    def node_logsumexp(V):
+        # m: max logit over the outlinks, z: sum of e = exp(logit - m); rows of m and z are the nodes with outlinks
+        L = -(c_sorted + V[to_sorted]) / tau
+        m = np.maximum.reduceat(L, starts, axis=0)
+        e = np.exp(L - np.repeat(m, reps, axis=0))
+        return m, np.add.reduceat(e, starts, axis=0), e
+
+    for _ in range(n_iter):
+        m, z, _ = node_logsumexp(V)
+        V_new = np.full((n_nodes, n_dests), RL_INF)  # nodes without outlinks stay unreachable
+        V_new[has_out] = np.minimum(-tau * (m + np.log(z)), RL_INF)
+        V = np.where(is_dest, 0.0, V_new)
+
+    _, z, e = node_logsumexp(V)
+    p = np.empty_like(e)
+    p[order] = e / np.repeat(z, reps, axis=0)
+    p[is_dest[link_from]] = 0.0
+    return p
 
 
 class Node:
@@ -1178,7 +1389,7 @@ class Link:
 class Demand:
     """One OD traffic demand declaration.
 
-    Returned by ``World.adddemand()`` so that each declaration can be referenced individually, e.g. as a differentiation target.
+    Returned by ``World.adddemand()`` or ``World.adddemand_path()`` so that each declaration can be referenced individually, e.g. as a differentiation target.
 
     Parameters
     ----------
@@ -1194,24 +1405,34 @@ class Demand:
         Demand end time (s).
     flow : float
         Demand flow rate (veh/s).
+    path : tuple[str, ...] or None, optional
+        Explicit ordered sequence of link names when ``route_choice="path"``.
 
     Attributes
     ----------
     id : int
         Index of this declaration in ``World.DEMANDS``.
+    path : tuple[str, ...] or None
+        Explicit link name sequence, or None for OD-routed demands.
+    path_id : int or None
+        Deduplicated path index assigned by ``World.finalize_scenario()`` when ``route_choice="path"``.
     """
 
-    def __init__(s, W, orig, dest, t_start, t_end, flow):
+    def __init__(s, W, orig, dest, t_start, t_end, flow, path=None):
         s.W = W
         s.orig = orig
         s.dest = dest
         s.t_start = t_start
         s.t_end = t_end
         s.flow = flow
+        s.path = tuple(path) if path is not None else None
+        s.path_id = None
         s.id = len(W.DEMANDS)
         W.DEMANDS.append(s)
 
     def __repr__(s):
+        if s.path is not None:
+            return f"<Demand {s.orig}->{s.dest} [{s.t_start}, {s.t_end}) flow={s.flow} path={list(s.path)}>"
         return f"<Demand {s.orig}->{s.dest} [{s.t_start}, {s.t_end}) flow={s.flow}>"
 
 
@@ -1240,11 +1461,35 @@ class World:
         If True, automatically compute diverge/absorption ratios from OD demand composition and shortest paths.
         If False (default), use ratios specified in addNode (diverge_ratio, absorption_ratio).
     route_choice : str or None, optional
-        "fix", "aon", "duo", "duo_multipoint", or "duo_logit" (default).
+        "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default), "duo_rl" or "path".
         None is the same as "duo_logit".
-    logit_temperature : float, optional
-        Temperature (s) of the logit route choice ("duo_logit").
-        Default 60.
+        "duo_rl" is the node-based recursive logit: at each node the outlinks are chosen by a logit on link cost + expected minimum cost (logsum) of the downstream node.
+        "path" assigns every demand strictly along its explicitly specified link sequence.
+    logit_scale : float, optional
+        Scale parameter (1/s) of the logit route choice ("duo_logit" and "duo_rl"), multiplying the negative generalized cost in the logit utility.
+        Default 1/60.
+        This is a behavioral parameter of the route choice model and should be set to reflect realistic driver perception; it is not an optimization hyperparameter to be annealed.
+    logit_temperature : float or None, optional
+        Deprecated backward-compatibility parameter specifying the inverse scale ``1 / logit_scale`` (s).
+        Default None.
+        When a float or int is given, it takes precedence over ``logit_scale`` with a warning.
+    rl_alpha_dial : float, optional
+        "duo_rl" only.
+        Coefficient of the backtrack penalty alpha * max(0, phi[end] - phi[start]) added to the cost of each link, where phi is the free-flow shortest time to the destination.
+        Default 1.5.
+    rl_gamma_adj : float, optional
+        "duo_rl" only (JAX).
+        Damping factor of the implicit derivative in forward and reverse mode.
+        With 1, the derivative is exact when both iterations converge.
+        Default 0.99.
+    rl_n_iter : int, optional
+        "duo_rl" only.
+        Number of iterations for the soft Bellman value function and its implicit derivative.
+        Default 50.
+    rl_rho_max : float, optional
+        "duo_rl" only.
+        Safety margin of the existence check of the value function: the spectral radius of the free-flow weight matrix of each destination must not exceed it.
+        Default 0.9.
     node_fifo : str, optional
         Per-destination allocation at nodes in the destination-aware modes ("aon", "duo", "duo_multipoint", "duo_logit").
         "fix" is a single-commodity model without destination classes, so the option has no effect there.
@@ -1276,8 +1521,9 @@ class World:
     def __init__(s, name="", deltat=None, tmax=2000, print_mode=1,
                  save_mode=1, show_mode=0, reaction_time=1,
                  random_seed=None, auto_diverge=False,
-                 route_choice="duo_logit", logit_temperature=60.0, node_fifo="strict",
-                 duo_travel_time="average", fifo_segments=4,
+                 route_choice="duo_logit", logit_scale=1/60, logit_temperature=None,
+                 node_fifo="strict", duo_travel_time="average", fifo_segments=4,
+                 rl_alpha_dial=1.5, rl_gamma_adj=0.99, rl_n_iter=50, rl_rho_max=0.9,
                  **kwargs):
         if node_fifo not in ("strict", "coarse"):
             raise ValueError(f"node_fifo must be 'strict' or 'coarse', got {node_fifo!r}")
@@ -1293,13 +1539,17 @@ class World:
         s.TMAX = tmax
         s.REACTION_TIME = reaction_time
         s.AUTO_DIVERGE = auto_diverge
-        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default)
+        # Route choice: "fix", "aon", "duo", "duo_multipoint", "duo_logit" (default), "duo_rl", "path"
         if route_choice is None:
             route_choice = "duo_logit"
-        if route_choice not in ("fix", "aon", "duo", "duo_multipoint", "duo_logit"):
-            raise ValueError(f"route_choice must be 'fix', 'aon', 'duo', 'duo_multipoint' or 'duo_logit', got {route_choice!r}")
+        if route_choice not in ("fix", "aon", "duo", "duo_multipoint", "duo_logit", "duo_rl", "path"):
+            raise ValueError(f"route_choice must be 'fix', 'aon', 'duo', 'duo_multipoint', 'duo_logit', 'duo_rl' or 'path', got {route_choice!r}")
         s.ROUTE_CHOICE = route_choice
-        s.LOGIT_TEMPERATURE = logit_temperature
+        s.LOGIT_TEMPERATURE = _resolve_logit_temperature(logit_scale, logit_temperature)
+        s.RL_ALPHA_DIAL = rl_alpha_dial
+        s.RL_GAMMA_ADJ = rl_gamma_adj
+        s.RL_N_ITER = int(rl_n_iter)
+        s.RL_RHO_MAX = rl_rho_max
         s.print_mode = print_mode
         s.save_mode = save_mode
 
@@ -1318,6 +1568,8 @@ class World:
 
         s._shortest_paths = {}
         s._ff_travel_times = {}
+        s._paths = []
+        s._path_names = []
 
     def get_link(s, name):
         """Get a link by name.
@@ -1452,8 +1704,8 @@ class World:
                     congestion_pricing=congestion_pricing)
         return link
 
-    def adddemand(s, orig, dest, t_start, t_end, flow=-1, volume=-1, **kwargs):
-        """Add OD traffic demand.
+    def adddemand(s, orig, dest, t_start, t_end, flow=-1, volume=-1, path=None, **kwargs):
+        """Add OD traffic demand, optionally with an explicit link sequence.
 
         Parameters
         ----------
@@ -1471,6 +1723,8 @@ class World:
         volume : float, optional
             Total demand volume (veh).
             Converted to flow internally.
+        path : sequence[str | Link] or PathRef or None, optional
+            Ordered sequence of links from ``orig`` to ``dest`` (used when ``route_choice="path"``).
 
         Returns
         -------
@@ -1483,8 +1737,75 @@ class World:
             dest = dest.name
         if volume > 0 and flow < 0:
             flow = volume / (t_end - t_start)
+        path_names = None
+        if path is not None:
+            if isinstance(path, (str, bytes)):
+                raise ValueError(f"path must be a sequence of links or link names, not a string ({path!r}).")
+            raw = path.link_names if hasattr(path, "link_names") else path
+            try:
+                items = list(raw)
+            except TypeError as exc:
+                raise ValueError(f"path must be a sequence of links or link names, got {type(path).__name__}.") from exc
+            names = []
+            for l in items:
+                if isinstance(l, Link):
+                    names.append(l.name)
+                elif isinstance(l, str):
+                    names.append(l)
+                else:
+                    raise ValueError(f"Invalid link reference {l!r} in path.")
+            path_names = tuple(names)
+            if len(path_names) == 0:
+                raise ValueError("path must contain at least one link")
         s.demand_info.append((orig, dest, t_start, t_end, flow))
-        return Demand(s, orig, dest, t_start, t_end, flow)
+        return Demand(s, orig, dest, t_start, t_end, flow, path=path_names)
+
+    def adddemand_path(s, path, t_start, t_end, flow=-1, volume=-1):
+        """Add traffic demand along an explicit path, inferring origin and destination from its endpoints.
+
+        Parameters
+        ----------
+        path : sequence[str | Link] or PathRef
+            Non-empty ordered sequence of connected links.
+        t_start : float
+            Demand start time (s).
+        t_end : float
+            Demand end time (s).
+        flow : float, optional
+            Demand flow rate (veh/s).
+            Specify either flow or volume.
+        volume : float, optional
+            Total demand volume (veh).
+            Converted to flow internally.
+
+        Returns
+        -------
+        Demand
+            The created demand declaration.
+        """
+        if isinstance(path, (str, bytes)):
+            raise ValueError(f"path must be a sequence of links or link names, not a string ({path!r}).")
+        raw_seq = path.link_names if hasattr(path, "link_names") else path
+        try:
+            raw = list(raw_seq)
+        except TypeError as exc:
+            raise ValueError(f"path must be a sequence of links or link names, got {type(path).__name__}.") from exc
+        if len(raw) == 0:
+            raise ValueError("path must contain at least one link")
+        links = []
+        for l in raw:
+            if isinstance(l, Link):
+                ln = l.name
+            elif isinstance(l, str):
+                ln = l
+            else:
+                raise ValueError(f"Invalid link reference {l!r} in path.")
+            if ln not in s.LINKS_NAME_DICT:
+                raise ValueError(f"Unknown link {ln!r} in path.")
+            links.append(s.LINKS_NAME_DICT[ln])
+        orig = links[0].start_node.name
+        dest = links[-1].end_node.name
+        return s.adddemand(orig, dest, t_start, t_end, flow=flow, volume=volume, path=[l.name for l in links])
 
     def set_toll(s, link, profile):
         """Set a time-dependent congestion pricing toll on a link.
@@ -1497,6 +1818,39 @@ class World:
             Function of time (s) returning the toll value in seconds (time equivalent), e.g. an ``api.PiecewiseConstant``.
         """
         s.get_link(link).congestion_pricing = profile
+
+    def set_logit_scale(s, logit_scale):
+        """Set the scale parameter of the logit route choice ("duo_logit" and "duo_rl").
+
+        This is a behavioral parameter of the route choice model and should be set to reflect realistic driver perception; it is not an optimization hyperparameter to be annealed.
+
+        Parameters
+        ----------
+        logit_scale : float
+            Logit scale parameter (1/s), must be finite and positive.
+        """
+        s.LOGIT_TEMPERATURE = _logit_scale_to_tau(logit_scale)
+        if s.finalized and s.ROUTE_CHOICE == "duo_rl":
+            ff_cost = np.array([l.length / l.u for l in s.LINKS])
+            rl_check_existence(ff_cost[:, None] + s._rl_pi, s._duo_link_from_idx, s._duo_link_to_idx,
+                               s._rl_dest_ids, len(s.NODES), s.LOGIT_TEMPERATURE, s.RL_RHO_MAX)
+
+    @property
+    def LOGIT_SCALE(s):
+        """Scale parameter (1/s) of the logit route choice ("duo_logit" and "duo_rl").
+
+        This is a behavioral parameter of the route choice model and is not an optimization hyperparameter to be annealed.
+
+        Returns
+        -------
+        float
+            Current logit scale ``1 / LOGIT_TEMPERATURE`` (1/s).
+        """
+        return 1.0 / s.LOGIT_TEMPERATURE
+
+    @LOGIT_SCALE.setter
+    def LOGIT_SCALE(s, logit_scale):
+        s.set_logit_scale(logit_scale)
 
     def _compute_shortest_paths(s):
         """Compute shortest paths by free-flow time for all OD pairs using Dijkstra."""
@@ -1699,8 +2053,15 @@ class World:
                 node.build_turning_fraction_matrix()
         s._register_demands_to_origins()
 
+        if s.ROUTE_CHOICE != "path" and any(d.path is not None for d in s.DEMANDS):
+            raise ValueError(
+                f"Explicit demand path requires route_choice='path', got route_choice={s.ROUTE_CHOICE!r}."
+            )
+        if s.ROUTE_CHOICE == "path":
+            s._init_path_routing()
+
         # DUO / AON initialization (per-destination tracking)
-        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
+        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
             # Sorted for a stable destination-axis ordering across runs.
             s._destinations = sorted(set(dest for _, dest, _, _, _ in s.demand_info))
             s._od_demands = {}  # {(orig, dest): [(t_start, t_end, flow)]}
@@ -1746,6 +2107,15 @@ class World:
             s._duo_link_from_idx = np.array([s._duo_node_idx[l.start_node.name] for l in s.LINKS], dtype=np.int32)
             s._duo_link_to_idx = np.array([s._duo_node_idx[l.end_node.name] for l in s.LINKS], dtype=np.int32)
             s._duo_dest_idx = {d: s._duo_node_idx[d] for d in s._destinations}
+
+            # duo_rl: backtrack penalty from the free-flow costs and existence check of the value function
+            if s.ROUTE_CHOICE == "duo_rl":
+                dest_ids = np.array([s._duo_dest_idx[d] for d in s._destinations], dtype=np.int32)
+                ff_cost = np.array([l.length / l.u for l in s.LINKS])
+                s._rl_pi = rl_backtrack_penalty(ff_cost, s._duo_link_from_idx, s._duo_link_to_idx, dest_ids, n_nodes, s.RL_ALPHA_DIAL)
+                s._rl_dest_ids = dest_ids
+                rl_check_existence(ff_cost[:, None] + s._rl_pi, s._duo_link_from_idx, s._duo_link_to_idx,
+                                   dest_ids, n_nodes, s.LOGIT_TEMPERATURE, s.RL_RHO_MAX)
 
             # Pre-compute link property arrays for vectorized travel time
             n_links = len(s.LINKS)
@@ -1887,8 +2257,11 @@ class World:
         if not s.finalized:
             s.finalize_scenario()
 
-        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "aon"):
+        if s.ROUTE_CHOICE in ("duo", "duo_multipoint", "duo_logit", "duo_rl", "aon"):
             s._exec_duo(duration_t)
+            return
+        if s.ROUTE_CHOICE == "path":
+            s._exec_path(duration_t)
             return
 
         if duration_t is not None:
@@ -1977,7 +2350,7 @@ class World:
             Only returned when route_choice is "duo_logit".
         link_cost_arr : np.ndarray, shape (n_links,), float64
             Generalized link cost (travel time + toll).
-            Only returned when route_choice is "duo_logit".
+            Only returned when route_choice is "duo_logit" or "duo_rl".
         """
         if link_tt_arr is None:
             link_tt_arr = s._duo_link_tt(t_seconds)
@@ -2018,7 +2391,7 @@ class World:
             tree_arr[di] = prev_link_idx
             dist_arr[di] = dist
 
-        if s.ROUTE_CHOICE == "duo_logit":
+        if s.ROUTE_CHOICE in ("duo_logit", "duo_rl"):
             return tree_arr, dist_arr, link_cost_arr
         return tree_arr
 
@@ -2093,9 +2466,9 @@ class World:
 
         tree_arr = None  # (n_dests, n_nodes) int32
         dist_arr = None  # (n_dests, n_nodes) float, for duo_logit
-        link_cost_arr = None  # (n_links,) float, for duo_logit
+        link_cost_arr = None  # (n_links,) float, for duo_logit and duo_rl
         route_P = None  # per-node routing matrices (n_dests, n_out)
-        use_logit = (s.ROUTE_CHOICE == "duo_logit")
+        use_logit = s.ROUTE_CHOICE in ("duo_logit", "duo_rl")
         strict = (s.NODE_FIFO == "strict")
         tt_average = (s.DUO_TRAVEL_TIME == "average" and s.ROUTE_CHOICE != "aon")
 
@@ -2257,12 +2630,18 @@ class World:
             A row is all zeros when the destination is unreachable from the node (hard routing).
         """
         route_P = []
+        if s.ROUTE_CHOICE == "duo_rl":
+            cost_eff = link_cost_arr[:, None] + s._rl_pi
+            p_rl = rl_route_prob_np(cost_eff, s._duo_link_from_idx, s._duo_link_to_idx, s._rl_dest_ids,
+                                    len(s.NODES), s.LOGIT_TEMPERATURE, s.RL_N_ITER)  # (n_links, n_dests)
         for ni, oids in enumerate(s._duo_node_outlink_ids):
             if not oids:
                 route_P.append(None)
                 continue
             oids_arr = np.asarray(oids)
-            if s.ROUTE_CHOICE == "duo_logit":
+            if s.ROUTE_CHOICE == "duo_rl":
+                P = p_rl[oids_arr, :].T
+            elif s.ROUTE_CHOICE == "duo_logit":
                 costs = link_cost_arr[oids_arr][None, :] + dist_arr[:, s._duo_link_to_idx[oids_arr]]
                 costs = costs - costs.min(axis=1, keepdims=True)
                 weights = np.exp(-costs / s.LOGIT_TEMPERATURE)
@@ -2381,6 +2760,403 @@ class World:
         out_d = (cum_out_new - cum_out[:, T]) / dt
         cum_out[:, T1] = cum_out_new
         s._duo_all_ifd[oids] += P.T * out_d[None, :]
+
+        node.demand_queue = max(cum_dem_agg[T1] - N_out_new, 0.0)
+        node.demand_queue_history.append(node.demand_queue)
+
+    def _init_path_routing(s):
+        """Validate explicit demand paths and build sparse slot tables for ``route_choice="path"``."""
+        s._paths = []
+        s._path_names = []
+        path_to_id = {}
+
+        for idx, d in enumerate(s.DEMANDS):
+            if d.path is None or len(d.path) == 0:
+                raise ValueError(
+                    f"route_choice='path' requires every demand to specify a non-empty path (demand #{idx}: {d.orig}->{d.dest})."
+                )
+            links = []
+            for ln in d.path:
+                if ln not in s.LINKS_NAME_DICT:
+                    raise ValueError(f"Unknown link {ln!r} in path of demand #{idx}.")
+                links.append(s.LINKS_NAME_DICT[ln])
+            if links[0].start_node.name != d.orig:
+                raise ValueError(
+                    f"Path start node '{links[0].start_node.name}' does not match demand origin '{d.orig}'."
+                )
+            if links[-1].end_node.name != d.dest:
+                raise ValueError(
+                    f"Path end node '{links[-1].end_node.name}' does not match demand destination '{d.dest}'."
+                )
+            for k in range(len(links) - 1):
+                if links[k].end_node is not links[k + 1].start_node:
+                    raise ValueError(
+                        f"Disconnected path in demand #{idx}: link '{links[k].name}' ends at "
+                        f"'{links[k].end_node.name}', next link '{links[k + 1].name}' starts at '{links[k + 1].start_node.name}'."
+                    )
+            key = tuple(d.path)
+            pid = path_to_id.get(key)
+            if pid is None:
+                pid = len(s._paths)
+                path_to_id[key] = pid
+                s._path_names.append(key)
+                s._paths.append(tuple(l.id for l in links))
+            d.path_id = pid
+
+        s._path_origin_nodes = []
+        s._path_dest_nodes = []
+        s._path_other_nodes = []
+        s._path_multi_out_nodes = []
+        for node in s.NODES:
+            nt = node.node_type()
+            if nt == "origin":
+                s._path_origin_nodes.append(node)
+            elif nt == "destination":
+                s._path_dest_nodes.append(node)
+            else:
+                s._path_other_nodes.append(node)
+                if len(node.outlinks) > 1:
+                    s._path_multi_out_nodes.append(node)
+
+        s._path_node_outlink_ids = [[s.LINKS_NAME_DICT[ln].id for ln in node.outlinks] for node in s.NODES]
+        outpos = {}
+        for oids in s._path_node_outlink_ids:
+            for j, lid in enumerate(oids):
+                outpos[lid] = j
+
+        n_paths = len(s._paths)
+        n_links = len(s.LINKS)
+        if n_paths == 0:
+            s._path_n_slots = 0
+            return
+
+        lens = [len(p) for p in s._paths]
+        first = np.cumsum([0] + lens[:-1]).astype(np.int32)
+        slot_link = np.concatenate([np.asarray(p, dtype=np.int32) for p in s._paths])
+        n_slots = int(slot_link.size)
+        slot_next = np.full(n_slots, -1, dtype=np.int32)
+        slot_next_outpos = np.full(n_slots, -1, dtype=np.int32)
+        for p, links_p in enumerate(s._paths):
+            base = int(first[p])
+            for k in range(len(links_p) - 1):
+                slot_next[base + k] = base + k + 1
+                slot_next_outpos[base + k] = outpos[links_p[k + 1]]
+
+        s._path_n_slots = n_slots
+        s._path_slot_link = slot_link
+        s._path_slot_next = slot_next
+        s._path_slot_next_outpos = slot_next_outpos
+        s._path_first_slot = first
+        s._path_first_outpos = np.array([outpos[p[0]] for p in s._paths], dtype=np.int32)
+        s._path_slot_end_node_id = np.array([s.LINKS[int(li)].end_node.id for li in slot_link], dtype=np.int32)
+
+        s._path_cont_slots = np.flatnonzero(slot_next >= 0).astype(np.int32)
+        s._path_cont_next = slot_next[s._path_cont_slots]
+        s._path_term_slots = np.flatnonzero(slot_next < 0).astype(np.int32)
+        s._path_term_end_nodes = s._path_slot_end_node_id[s._path_term_slots]
+
+        s._path_ca_s = np.zeros((n_slots, s.TSIZE + 1))
+        s._path_cd_s = np.zeros((n_slots, s.TSIZE + 1))
+        s._path_ifs = np.zeros(n_slots)
+        s._path_ofs = np.zeros(n_slots)
+
+        s._path_link_slots = []
+        s._path_link_P = []
+        for li in range(n_links):
+            sl_ids = np.flatnonzero(slot_link == li).astype(np.int32)
+            s._path_link_slots.append(sl_ids)
+            n_out = len(s.LINKS[li].end_node.outlinks)
+            if n_out > 0 and sl_ids.size > 0:
+                P = np.zeros((sl_ids.size, n_out))
+                for r, sl in enumerate(sl_ids):
+                    op = int(slot_next_outpos[sl])
+                    if op >= 0:
+                        P[r, op] = 1.0
+                s._path_link_P.append(P)
+            else:
+                s._path_link_P.append(None)
+
+        path_orig_names = [s.LINKS[p[0]].start_node.name for p in s._paths]
+        s._path_orig_pids = {}
+        s._path_orig_first_slots = {}
+        s._path_orig_P = {}
+        s._path_orig_cum_dem = {}
+        s._path_orig_cum_dem_agg = {}
+        s._path_orig_cum_out = {}
+        s._path_orig_windows = {}
+
+        demands_by_orig = defaultdict(list)
+        for idx, d in enumerate(s.DEMANDS):
+            flow_val = s.demand_info[idx][4] if idx < len(s.demand_info) else d.flow
+            demands_by_orig[d.orig].append((d.t_start, d.t_end, flow_val, d.path_id))
+
+        for node in s._path_origin_nodes:
+            pids = np.array([p for p, onm in enumerate(path_orig_names) if onm == node.name], dtype=np.int32)
+            m_o = int(pids.size)
+            s._path_orig_pids[node.name] = pids
+            s._path_orig_first_slots[node.name] = first[pids] if m_o > 0 else np.zeros(0, dtype=np.int32)
+            n_out = len(node.outlinks)
+            P_o = np.zeros((m_o, max(n_out, 1)))
+            for r, p in enumerate(pids):
+                P_o[r, int(s._path_first_outpos[p])] = 1.0
+            s._path_orig_P[node.name] = P_o[:, :n_out]
+            s._path_orig_cum_dem[node.name] = np.zeros((m_o, s.TSIZE + 1))
+            s._path_orig_cum_dem_agg[node.name] = np.zeros(s.TSIZE + 1)
+            s._path_orig_cum_out[node.name] = np.zeros((m_o, s.TSIZE + 1))
+
+            pid_to_local = {int(p): r for r, p in enumerate(pids)}
+            windows = {}
+            for t0, t1, fl, pid in demands_by_orig.get(node.name, []):
+                loc = pid_to_local.get(int(pid))
+                if loc is None:
+                    continue
+                key = (t0, t1)
+                if key not in windows:
+                    windows[key] = np.zeros(m_o)
+                windows[key][loc] += fl
+            s._path_orig_windows[node.name] = list(windows.items())
+
+    def _exec_path(s, duration_t=None):
+        """Run path-specified LTM assignment (``route_choice="path"``).
+
+        Parameters
+        ----------
+        duration_t : float or None, optional
+            Duration to simulate (s).
+            None runs to completion.
+        """
+        if duration_t is not None:
+            t_end = min(s.T + int(duration_t / s.DELTAT), s.TSIZE)
+        else:
+            t_end = s.TSIZE
+
+        dt = s.DELTAT
+        LINKS = s.LINKS
+        n_links_t = len(LINKS)
+
+        if s._path_n_slots == 0:
+            while s.T < t_end:
+                s.TIME = s.T * dt
+                for node in s._path_origin_nodes:
+                    node.demand_queue = 0.0
+                    node.demand_queue_history.append(0.0)
+                for link in LINKS:
+                    link.cum_arrival[s.T + 1] = link.cum_arrival[s.T]
+                    link.cum_departure[s.T + 1] = link.cum_departure[s.T]
+                s.T += 1
+            if s.T >= s.TSIZE and s.print_mode:
+                print(f" Simulation completed (path). {s.NAME}")
+            return
+
+        origin_nodes = s._path_origin_nodes
+        dest_nodes = s._path_dest_nodes
+        other_nodes = s._path_other_nodes
+        ca_s = s._path_ca_s
+        cd_s = s._path_cd_s
+        ifs = s._path_ifs
+        ofs = s._path_ofs
+        link_slots = s._path_link_slots
+        link_P = s._path_link_P
+        cont_slots = s._path_cont_slots
+        cont_next = s._path_cont_next
+        term_slots = s._path_term_slots
+        term_end_nodes = s._path_term_end_nodes
+        strict = s.NODE_FIFO == "strict"
+
+        for node in s.NODES:
+            node._inlink_list = list(node.inlinks.values())
+
+        while s.T < t_end:
+            s.TIME = s.T * dt
+            T = s.T
+            T1 = T + 1
+
+            demands = {}
+            supplies = {}
+            for link in LINKS:
+                demands[link] = link.compute_demand(T)
+                supplies[link] = link.compute_supply(T)
+
+            if not strict:
+                for node in other_nodes:
+                    n_out = len(node.outlinks)
+                    if n_out == 0:
+                        continue
+                    agg_to_out = np.zeros(n_out)
+                    total = 0.0
+                    for inlink in node._inlink_list:
+                        sl_ids = link_slots[inlink.id]
+                        if sl_ids.size == 0:
+                            continue
+                        send_s = np.maximum(ca_s[sl_ids, T] - cd_s[sl_ids, T], 0.0)
+                        agg_to_out += send_s @ link_P[inlink.id]
+                        total += send_s.sum()
+                    pass_total = agg_to_out.sum()
+                    if total > 1e-10:
+                        node._path_coarse_abs = max(0.0, min(1.0, 1.0 - pass_total / total))
+                    else:
+                        node._path_coarse_abs = 0.0
+                    if n_out > 1:
+                        if pass_total > 1e-10:
+                            ratios = agg_to_out / pass_total
+                        else:
+                            ratios = np.full(n_out, 1.0 / n_out)
+                        for j, outlink_name in enumerate(node.outlinks):
+                            node.diverge_ratios[outlink_name] = ratios[j]
+                        B = node.turning_fraction_matrix
+                        if B is not None:
+                            for i in range(len(node._inlink_list)):
+                                B[i][:] = ratios
+
+            for link in LINKS:
+                link.inflow_rate = 0.0
+                link.outflow_rate = 0.0
+            ifs[:] = 0.0
+
+            for node in origin_nodes:
+                s._path_transfer_origin(node, T, supplies)
+            for node in dest_nodes:
+                for inlink in node._inlink_list:
+                    inlink.outflow_rate = demands[inlink]
+            for node in other_nodes:
+                if strict:
+                    s._path_transfer_fifo(node, T, demands, supplies)
+                else:
+                    prev_abs_cnt = node.absorbed_count
+                    prev_abs_rat = node.absorption_ratio
+                    node.absorption_ratio = getattr(node, "_path_coarse_abs", 0.0)
+                    node.compute_transfer(T, demands, supplies)
+                    node.absorption_ratio = prev_abs_rat
+                    node.absorbed_count = prev_abs_cnt
+
+            for li in range(n_links_t):
+                link = LINKS[li]
+                N_D_new = link.cum_departure[T] + dt * link.outflow_rate
+                sl_ids = link_slots[li]
+                if sl_ids.size > 0:
+                    if strict:
+                        cd_new = _fifo_lookup(link.cum_arrival, ca_s[sl_ids], N_D_new, T)
+                        ofs[sl_ids] = (cd_new - cd_s[sl_ids, T]) / dt
+                    else:
+                        N_U = link.cum_arrival[T]
+                        ofs[sl_ids] = ca_s[sl_ids, T] * (link.outflow_rate / N_U if N_U > 1e-10 else 0.0)
+                        cd_new = cd_s[sl_ids, T] + dt * ofs[sl_ids]
+                    cd_s[sl_ids, T1] = cd_new
+                link.cum_departure[T1] = N_D_new
+
+            if cont_slots.size > 0:
+                ifs[cont_next] += ofs[cont_slots]
+            if term_slots.size > 0:
+                for sl, nid in zip(term_slots, term_end_nodes):
+                    s.NODES[int(nid)].absorbed_count += ofs[int(sl)] * dt
+
+            ca_s[:, T1] = ca_s[:, T] + dt * ifs
+            for li in range(n_links_t):
+                sl_ids = link_slots[li]
+                inc = ifs[sl_ids].sum() * dt if sl_ids.size > 0 else 0.0
+                LINKS[li].cum_arrival[T1] = LINKS[li].cum_arrival[T] + inc
+
+            s.T += 1
+
+        if s.T >= s.TSIZE and s.print_mode:
+            print(f" Simulation completed (path). {s.NAME}")
+
+    def _path_transfer_fifo(s, node, t_index, demands, supplies):
+        """Node model on FIFO segments for ``route_choice="path"`` with ``node_fifo="strict"``."""
+        dt = s.DELTAT
+        inlinks = node._inlink_list
+        outlinks = [s.LINKS[li] for li in s._path_node_outlink_ids[node.id]]
+        n_out = len(outlinks)
+        ends = np.empty((len(inlinks), s.FIFO_SEGMENTS))
+        tf = np.empty((len(inlinks), s.FIFO_SEGMENTS, n_out))
+        for i, inlink in enumerate(inlinks):
+            sl_ids = s._path_link_slots[inlink.id]
+            if sl_ids.size == 0:
+                ends[i] = demands[inlink]
+                tf[i] = 1.0 / n_out
+            else:
+                ends[i], tf[i] = _cohort_segments(
+                    inlink.cum_arrival,
+                    s._path_ca_s[sl_ids],
+                    inlink.cum_departure[t_index],
+                    s._path_cd_s[sl_ids, t_index],
+                    demands[inlink],
+                    dt,
+                    t_index,
+                    s._path_link_P[inlink.id],
+                    s.FIFO_SEGMENTS,
+                )
+        q_in, q_out = _inm_fifo(
+            ends, tf, [l.merge_priority for l in inlinks], [supplies[l] for l in outlinks], node.flow_capacity
+        )
+        for i, inlink in enumerate(inlinks):
+            inlink.outflow_rate = q_in[i]
+        for j, outlink in enumerate(outlinks):
+            outlink.inflow_rate = q_out[j]
+
+    def _path_transfer_origin(s, node, t_index, supplies):
+        """Origin vertical queue transfer for ``route_choice="path"``."""
+        dt = s.DELTAT
+        t = t_index * dt
+        T = t_index
+        T1 = T + 1
+        pids = s._path_orig_pids[node.name]
+        if pids.size == 0:
+            node.demand_queue = 0.0
+            node.demand_queue_history.append(0.0)
+            return
+
+        cum_dem = s._path_orig_cum_dem[node.name]
+        cum_dem_agg = s._path_orig_cum_dem_agg[node.name]
+        cum_out = s._path_orig_cum_out[node.name]
+        P = s._path_orig_P[node.name]
+        oids = s._path_node_outlink_ids[node.id]
+        first_slots = s._path_orig_first_slots[node.name]
+
+        rate = np.zeros(cum_dem.shape[0])
+        for (t_start, t_end_d), darr in s._path_orig_windows.get(node.name, []):
+            if t_start <= t < t_end_d:
+                rate += darr
+        cum_dem[:, T1] = cum_dem[:, T] + dt * rate
+        cum_dem_agg[T1] = cum_dem_agg[T] + dt * rate.sum()
+
+        send_p = np.maximum(cum_dem[:, T1] - cum_out[:, T], 0.0)
+        N_out = cum_out[:, T].sum()
+        if s.NODE_FIFO == "strict":
+            demand = max(cum_dem_agg[T1] - N_out, 0.0) / dt
+            ends, tf = _cohort_segments(
+                cum_dem_agg, cum_dem, N_out, cum_out[:, T], demand, dt, T1, P, s.FIFO_SEGMENTS
+            )
+            q_in, q_out = _inm_fifo(
+                ends[None], tf[None], [1.0], [supplies[s.LINKS[li]] for li in oids], node.flow_capacity
+            )
+            flow = q_in[0]
+            for j, li in enumerate(oids):
+                s.LINKS[li].inflow_rate = q_out[j]
+        else:
+            out_demand = (send_p @ P) / dt
+            total_demand = out_demand.sum()
+            if total_demand > 1e-15:
+                min_ratio = min(1.0, node.flow_capacity / total_demand)
+                for j, li in enumerate(oids):
+                    if out_demand[j] > 1e-15:
+                        min_ratio = min(min_ratio, supplies[s.LINKS[li]] / out_demand[j])
+                min_ratio = max(min_ratio, 0.0)
+            else:
+                min_ratio = 0.0
+            flow = total_demand * min_ratio
+            for j, li in enumerate(oids):
+                s.LINKS[li].inflow_rate = out_demand[j] * min_ratio
+
+        N_out_new = N_out + flow * dt
+        if s.NODE_FIFO == "strict":
+            cum_out_new = _fifo_lookup(cum_dem_agg, cum_dem, N_out_new, T1)
+        else:
+            send_total = send_p.sum()
+            cum_out_new = cum_out[:, T] + (flow * dt * send_p / send_total if send_total > 1e-15 else 0.0)
+        out_p = (cum_out_new - cum_out[:, T]) / dt
+        cum_out[:, T1] = cum_out_new
+        s._path_ifs[first_slots] += out_p
 
         node.demand_queue = max(cum_dem_agg[T1] - N_out_new, 0.0)
         node.demand_queue_history.append(node.demand_queue)

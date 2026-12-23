@@ -53,8 +53,7 @@ def make_y_network():
     Free-flow TT: fast=75s, slow=150s.
     """
     W = World(name="", deltat=5, tmax=2000, print_mode=0,
-              route_choice="duo_logit", duo_travel_time="instant")
-    W.LOGIT_TEMPERATURE = 60.0
+              route_choice="duo_logit", logit_scale=1/60, duo_travel_time="instant")
     W.addNode("orig", 0, 0)
     W.addNode("mid1", 1, 1)
     W.addNode("mid2", 1, -1)
@@ -181,8 +180,8 @@ class TestLinkExitTimeBatch:
 class TestTravelTimeSoft:
     """Tests for the fully-differentiable soft routing travel time."""
 
-    def test_2link_straight_low_temp(self):
-        """On a straight road (no route choice), travel_time_soft matches travel_time at low temperature."""
+    def test_2link_straight_high_scale(self):
+        """On a straight road (no route choice), travel_time_soft matches travel_time at high logit_scale."""
         W = make_2link_network()
         params, config = world_to_jax(W)
         state = simulate(params, config)
@@ -191,7 +190,7 @@ class TestTravelTimeSoft:
         # With only one path, soft routing should match deterministic
         tt_fixed = float(travel_time([0, 1], t_dep, state, params, config))
         tt_soft = float(travel_time_soft(0, 2, t_dep, state, params, config,
-                                         temperature=10.0))
+                                         logit_scale=0.1))
 
         assert abs(tt_soft - tt_fixed) < 2.0, \
             f"Soft={tt_soft:.1f} vs fixed={tt_fixed:.1f}"
@@ -205,7 +204,7 @@ class TestTravelTimeSoft:
         slow_tt = 1000/10 + 500/10   # 150s
 
         tt_soft = float(travel_time_soft(0, 3, t_dep, state, params, config,
-                                         temperature=60.0))
+                                         logit_scale=1/60))
 
         assert fast_tt - 5.0 <= tt_soft <= slow_tt + 5.0, \
             f"Soft TT={tt_soft:.1f} not in [{fast_tt}, {slow_tt}]"
@@ -218,7 +217,7 @@ class TestTravelTimeSoft:
         def loss(p):
             s = simulate(p, config)
             return travel_time_soft(0, 2, 100.0, s, p, config,
-                                    temperature=60.0)
+                                    logit_scale=1/60)
 
         tt, grads = jax.jit(jax.value_and_grad(loss))(params)
         assert jnp.isfinite(tt) and tt > 0, f"JIT result: {tt}"
@@ -243,7 +242,7 @@ class TestLogsumTravelTime:
         expected_tt = 1000/20 + 1000/20  # 100s free flow
 
         tt_logsum = float(logsum_travel_time(0, 2, t_dep, state, params, config,
-                                             temperature=60.0))
+                                             logit_scale=1/60))
 
         # Logsum is a lower bound (soft-min <= min), so it can be slightly less than actual TT, but should be in the right ballpark.
         assert tt_logsum > 0, f"Logsum TT should be positive: {tt_logsum}"
@@ -258,7 +257,7 @@ class TestLogsumTravelTime:
         def loss(p):
             s = simulate(p, config)
             return logsum_travel_time(0, 2, 100.0, s, p, config,
-                                      temperature=60.0)
+                                      logit_scale=1/60)
 
         tt, grads = jax.jit(jax.value_and_grad(loss))(params)
         assert jnp.isfinite(tt) and tt > 0, f"JIT result: {tt}"
@@ -272,7 +271,7 @@ class TestLogsumTravelTime:
         fast_tt = 1000/20 + 500/20  # 75s (min-cost path)
 
         tt_logsum = float(logsum_travel_time(0, 3, t_dep, state, params, config,
-                                             temperature=60.0))
+                                             logit_scale=1/60))
 
         # Logsum <= min-cost (soft-min is always <= hard min)
         assert tt_logsum <= fast_tt + 5.0, \
@@ -344,3 +343,51 @@ class TestComputeLinkCostFromState:
         for i in range(config.n_links):
             assert abs(float(link_tt[i]) - float(expected[i])) < 5.0, \
                 f"Link {i}: TT={float(link_tt[i])}, expected~{float(expected[i])}"
+
+
+class TestLogitScaleAndTemperatureCompat:
+    """Verify logit_scale and backward-compatible temperature handling in soft/logsum travel times."""
+
+    @pytest.mark.parametrize("fn", [travel_time_soft, logsum_travel_time])
+    def test_scale_and_temperature_precedence(self, y_network_run, fn):
+        import warnings
+        params, config, state = y_network_run
+        t_dep = 100.0
+
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            v_default = float(fn(0, 3, t_dep, state, params, config))
+            v_scale60 = float(fn(0, 3, t_dep, state, params, config, logit_scale=1/60))
+            v_scale25 = float(fn(0, 3, t_dep, state, params, config, logit_scale=1/25))
+        assert len(rec) == 0
+        assert v_default == pytest.approx(v_scale60, rel=1e-7)
+        assert abs(v_scale25 - v_scale60) > 1.0
+
+        # Deprecated temperature alone works and emits UserWarning
+        with pytest.warns(UserWarning, match="logit_scale"):
+            v_temp25 = float(fn(0, 3, t_dep, state, params, config, temperature=25))
+        assert v_temp25 == pytest.approx(v_scale25, rel=1e-7)
+
+        # Both specified: temperature takes precedence and emits UserWarning
+        with pytest.warns(UserWarning, match="logit_scale"):
+            v_both = float(fn(0, 3, t_dep, state, params, config, logit_scale=1/200, temperature=25.0))
+        assert v_both == pytest.approx(v_scale25, rel=1e-7)
+
+        # Invalid values and types
+        for bad_val in (0, -0.5, np.nan, np.inf):
+            with pytest.raises(ValueError):
+                fn(0, 3, t_dep, state, params, config, logit_scale=bad_val)
+            with pytest.raises(ValueError):
+                fn(0, 3, t_dep, state, params, config, temperature=bad_val)
+        for bad_type in (True, "0.1"):
+            with pytest.raises(TypeError):
+                fn(0, 3, t_dep, state, params, config, logit_scale=bad_type)
+            with pytest.raises(TypeError):
+                fn(0, 3, t_dep, state, params, config, temperature=bad_type)
+
+    def test_jit_tracer_logit_scale(self, y_network_run):
+        params, config, state = y_network_run
+        f = jax.jit(lambda sc: travel_time_soft(0, 3, 100.0, state, params, config, logit_scale=sc))
+        v_jit = float(f(jnp.float32(1/25)))
+        v_ref = float(travel_time_soft(0, 3, 100.0, state, params, config, logit_scale=1/25))
+        assert v_jit == pytest.approx(v_ref, rel=1e-5)

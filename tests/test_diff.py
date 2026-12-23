@@ -1287,8 +1287,7 @@ class TestTieConvention:
 
 def _build_duo_regression():
     W = World(name="", deltat=5, tmax=4000, print_mode=0,
-              route_choice="duo_logit", duo_travel_time="instant")
-    W.LOGIT_TEMPERATURE = 60.0
+              route_choice="duo_logit", logit_scale=1/60, duo_travel_time="instant")
     W.addNode("orig", 0, 0); W.addNode("mid1", 1, 1)
     W.addNode("mid2", 1, -1); W.addNode("dest", 2, 0)
     W.addLink("fast1", "orig", "mid1", length=1000, free_flow_speed=20, capacity=0.8)

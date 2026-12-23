@@ -26,7 +26,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install numpy pandas matplotlib pillow pytest pytest-xdist jax[cpu]
+          pip install numpy scipy pandas matplotlib pillow pytest pytest-xdist jax[cpu]
 
       - name: Get JAX version
         id: jax-ver

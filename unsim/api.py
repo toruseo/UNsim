@@ -255,6 +255,55 @@ class TollVariable:
         return f"<TollVariable {len(self.link_ids)} links x {self.n_steps} steps>"
 
 
+@dataclass(frozen=True)
+class PathFlowVariable:
+    """Optimization variable block: departure flow rates on selected paths over time steps.
+
+    Created via ``DifferentiableWorld.path_flow_variable()`` when ``route_choice="path"``.
+
+    Attributes
+    ----------
+    path_ids : tuple of int
+        Selected compiled path indices.
+    n_steps : int
+        Number of time discretization blocks.
+    step_size : int
+        Simulation timesteps per block (1 for per-timestep resolution).
+    tsize : int
+        Total simulation timesteps.
+    path_names : tuple of str
+        Display labels for selected paths.
+    initial : float or array_like or None
+        Initial flow rates (veh/s), or None to average the compiled base ``path_demand_rate`` over each time block.
+        When block boundaries do not align with demand windows ``[t_start, t_end)``, block-averaging conserves total volume while replacing instantaneous departure rates within straddling blocks by the block average.
+    lower : float or None
+        Lower bound (veh/s), applied by projection during optimization.
+    upper : float or None
+        Upper bound (veh/s).
+    """
+    path_ids: tuple
+    n_steps: int
+    step_size: int
+    tsize: int
+    path_names: tuple = dc_field(compare=False, default=())
+    initial: object = dc_field(compare=False, default=None)
+    lower: float = dc_field(compare=False, default=0.0)
+    upper: float = dc_field(compare=False, default=None)
+
+    @property
+    def shape(self):
+        """Shape of the variable block."""
+        return (len(self.path_ids), self.n_steps)
+
+    @property
+    def size(self):
+        """Number of scalar entries."""
+        return len(self.path_ids) * self.n_steps
+
+    def __repr__(self):
+        return f"<PathFlowVariable {len(self.path_ids)} paths x {self.n_steps} steps>"
+
+
 class CustomVariable:
     """User-defined variable with a custom injection into Params.
 
@@ -317,6 +366,24 @@ class VariableSet:
     def __init__(self, model, refs):
         self._model = model
         self._refs = list(refs)
+        pf_pids = set()
+        for ref in self._refs:
+            if isinstance(ref, PathFlowVariable):
+                overlap = pf_pids.intersection(ref.path_ids)
+                if overlap:
+                    raise ValueError(
+                        f"Duplicate PathFlowVariable coverage for path_id(s) {sorted(overlap)}."
+                    )
+                pf_pids.update(ref.path_ids)
+        if pf_pids:
+            for ref in self._refs:
+                if isinstance(ref, ParameterRef) and ref.kind == "demand" and ref.field == "flow":
+                    d = model._snapshot_demand(ref.index)
+                    if d.path_id in pf_pids:
+                        raise ValueError(
+                            f"Cannot combine Demand flow parameter {ref.name!r} (path_id={d.path_id}) "
+                            f"with PathFlowVariable covering the same path."
+                        )
         self._offsets = []
         offset = 0
         for ref in self._refs:
@@ -351,6 +418,16 @@ class VariableSet:
         """Return the base value of one ref from params or the authoring layer."""
         if isinstance(ref, TollVariable):
             return jnp.full(ref.shape, ref.initial, dtype=jnp.float32)
+        if isinstance(ref, PathFlowVariable):
+            if ref.initial is not None:
+                return jnp.broadcast_to(jnp.asarray(ref.initial, dtype=jnp.float32), ref.shape)
+            ids = jnp.array(ref.path_ids, dtype=jnp.int32)
+            base = params.path_demand_rate[ids].astype(jnp.float32)
+            if ref.step_size == 1:
+                return base
+            blk = jnp.arange(ref.tsize) // ref.step_size
+            cnt = jnp.bincount(blk, length=ref.n_steps).astype(jnp.float32)
+            return jax.ops.segment_sum(base.T, blk, num_segments=ref.n_steps).T / cnt
         if isinstance(ref, CustomVariable):
             return jnp.broadcast_to(jnp.asarray(ref.initial, dtype=jnp.float32), ref.shape)
         i = ref.index
@@ -411,15 +488,26 @@ class VariableSet:
                 ids = jnp.array(ref.link_ids, dtype=jnp.int32)
                 params = params._replace(toll=params.toll.at[ids].set(sl))
                 continue
+            if isinstance(ref, PathFlowVariable):
+                ids = jnp.array(ref.path_ids, dtype=jnp.int32)
+                expanded = sl if ref.step_size == 1 else sl[:, jnp.arange(ref.tsize) // ref.step_size]
+                new_pdr = params.path_demand_rate.at[ids].set(expanded.astype(params.path_demand_rate.dtype))
+                pc = self._model._config.path_config
+                new_dr = jnp.zeros_like(params.demand_rate).at[pc.path_origin_node].add(new_pdr)
+                params = params._replace(path_demand_rate=new_pdr, demand_rate=new_dr)
+                continue
             i = ref.index
             if ref.kind == "demand" and ref.field == "flow":
                 d = self._model._snapshot_demand(i)
                 oid, did, i0, i1 = self._model._demand_slots(d)
                 delta = sl - d.flow
-                params = params._replace(
+                upd = dict(
                     demand_rate=params.demand_rate.at[oid, i0:i1].add(delta),
                     od_demand_rate=params.od_demand_rate.at[oid, did, i0:i1].add(delta),
                 )
+                if d.path_id is not None and params.path_demand_rate is not None and params.path_demand_rate.shape[0] > 0:
+                    upd["path_demand_rate"] = params.path_demand_rate.at[d.path_id, i0:i1].add(delta)
+                params = params._replace(**upd)
             elif ref.kind == "link" and ref.field in _FD_FIELDS:
                 link = self._model._snapshot_link(i)
                 u, kappa, q_star = _fd_triplet(link, ref.fd_parameterization, ref.field, sl)
@@ -621,7 +709,7 @@ class ODView:
         self._o = orig_id
         self._d = dest_id
 
-    def travel_time(self, departure_time, method="soft", temperature=None):
+    def travel_time(self, departure_time, method="soft", logit_scale=None, temperature=None):
         """OD travel time (s).
 
         Parameters
@@ -632,17 +720,27 @@ class ODView:
             "soft" for fully differentiable soft route choice (default).
             "auto" for shortest-path chaining (route choice itself is not differentiated).
             "logsum" for the expected perceived cost under logit route choice.
-        temperature : float or None, optional
-            Logit temperature (s) for "soft" and "logsum".
+        logit_scale : float or None, optional
+            Logit scale parameter (1/s) for "soft" and "logsum".
+            This is a behavioral parameter of the route choice model and should be set to reflect realistic driver perception; it is not an optimization hyperparameter to be annealed.
             None uses the compiled default.
+        temperature : float or None, optional
+            Deprecated backward-compatibility parameter specifying ``1 / logit_scale`` (s).
+            When given, it takes precedence over ``logit_scale`` with a warning.
         """
         r = self._r
         if method == "soft":
-            return core.travel_time_soft(self._o, self._d, departure_time, r.state, r.params, r.config, temperature=temperature)
+            return core.travel_time_soft(
+                self._o, self._d, departure_time, r.state, r.params, r.config,
+                logit_scale=logit_scale, temperature=temperature,
+            )
         if method == "auto":
             return core.travel_time_auto(self._o, self._d, departure_time, r.state, r.params, r.config)
         if method == "logsum":
-            return core.logsum_travel_time(self._o, self._d, departure_time, r.state, r.params, r.config, temperature=temperature)
+            return core.logsum_travel_time(
+                self._o, self._d, departure_time, r.state, r.params, r.config,
+                logit_scale=logit_scale, temperature=temperature,
+            )
         raise ValueError(f"Unknown method: {method}")
 
 
@@ -689,6 +787,47 @@ class SimResult:
         oi, _ = self._model._resolve_node(orig)
         di, _ = self._model._resolve_node(dest)
         return ODView(self, oi, di)
+
+    def path_travel_times(self, paths=None):
+        """FIFO experienced travel times across all departure timesteps.
+        Differentiable.
+
+        Follows the same travel-time definition as ``unsim_diff.travel_time`` (and ``PathView.travel_time``).
+        Travel time is measured from entry into the upstream end of each path's first link at ``t_k = k * deltat``, so waiting time in the vertical demand queue at the origin node is not included.
+        For vehicles that do not finish exiting before the simulation horizon ``tmax = tsize * deltat``, link exit times are truncated at the horizon ``tmax`` (returning a finite horizon-truncated value rather than ``inf``).
+
+        Parameters
+        ----------
+        paths : sequence[PathRef | Demand | sequence[Link | str]] or None, optional
+            Paths to evaluate.
+            None (default) evaluates all compiled demand paths when ``route_choice="path"``.
+
+        Returns
+        -------
+        jnp.ndarray, (n_paths, tsize)
+            Experienced link-chain travel times (s) for first-link entries at ``t_k = k * deltat`` (excluding origin vertical-queue waiting time and truncated at ``tmax`` if not exited by ``tmax``).
+        """
+        if paths is None:
+            return core.path_travel_times(self.state, self.params, self.config)
+        if isinstance(paths, (str, bytes)):
+            raise ValueError(f"paths must be a sequence of paths, not a string ({paths!r}).")
+        seqs = []
+        for p in paths:
+            if isinstance(p, (str, bytes)):
+                raise ValueError(
+                    f"Each element of paths must be a link sequence, PathRef, or Demand, not a string ({p!r})."
+                )
+            if isinstance(p, Demand):
+                d = self._model._snapshot_demand(p.id)
+                if d.path is None:
+                    raise ValueError(f"Demand #{d.id} has no explicit path.")
+                pref = self._model.path(d.path)
+            elif isinstance(p, PathRef):
+                pref = p
+            else:
+                pref = self._model.path(p)
+            seqs.append(list(pref.link_ids))
+        return core.path_travel_times(self.state, self.params, self.config, path_links_pad=seqs)
 
     @property
     def analyzer(self):
@@ -813,6 +952,10 @@ class Objective:
                 lines.append(f"    toll on {len(ref.link_ids)} links [s]")
                 lines.append(f"        toll steps: {ref.n_steps} x {float(config.toll_step_size) * config.deltat:.0f} s")
                 continue
+            if isinstance(ref, PathFlowVariable):
+                lines.append(f"    path flow on {len(ref.path_ids)} paths [veh/s]")
+                lines.append(f"        flow steps: {ref.n_steps} x {float(ref.step_size) * config.deltat:.0f} s")
+                continue
             if isinstance(ref, CustomVariable):
                 lines.append(f"    {ref.name} (custom variable, shape {ref.shape})")
                 lines.append("        injection: user-defined; FD consistency not enforced")
@@ -827,11 +970,14 @@ class Objective:
         lines.append("")
         lines.append("Route choice:")
         lines.append(f"    {model.route_choice}")
-        if config.use_logit:
-            lines.append(f"    temperature: {config.logit_temperature:.0f} s")
-        if config.tt_average:
-            lines.append("    travel time: average since the previous route update")
-        lines.append("    gradient through discrete shortest-path index: no")
+        if config.use_logit or config.use_rl:
+            lines.append(f"    logit_scale: {1.0 / config.logit_temperature:.4g} 1/s")
+        if model.route_choice == "path":
+            lines.append("    explicit path assignment (fixed link sequences)")
+        else:
+            if config.tt_average:
+                lines.append("    travel time: average since the previous route update")
+            lines.append("    gradient through discrete shortest-path index: no")
         lines.append("")
         lines.append("Static quantities:")
         lines.append("    topology, time grid, link length")
@@ -1025,10 +1171,13 @@ class DifferentiableWorld:
         # Destination ordering must match world_to_jax (sorted destination names).
         dests = sorted(set(d for _, d, _, _, _ in self._world.demand_info))
         self._dest_index = {name: i for i, name in enumerate(dests)}
-        if self.route_choice in ("duo", "duo_multipoint", "duo_logit"):
+        self._path_index = {tuple(names): i for i, names in enumerate(getattr(self._world, "_path_names", []))}
+        if self.route_choice in ("duo", "duo_multipoint", "duo_logit", "duo_rl"):
             self._simulate = core.simulate_duo
         elif self.route_choice == "aon":
             self._simulate = core.simulate_aon
+        elif self.route_choice == "path":
+            self._simulate = core.simulate_path
         else:
             self._simulate = core.simulate
 
@@ -1251,6 +1400,108 @@ class DifferentiableWorld:
             names.append(name)
         return TollVariable(link_ids=tuple(ids), n_steps=int(self._config.n_toll_steps),
                             link_names=tuple(names), initial=float(initial), lower=lower, upper=upper)
+
+    def _resolve_compiled_path(self, p):
+        """Resolve a compiled path reference (index, Demand, PathRef, or link list) to (path_id, label)."""
+        if isinstance(p, (str, bytes)):
+            raise ValueError(
+                f"Path specification must be a path index, Demand, PathRef, or sequence of links, not a string ({p!r})."
+            )
+        path_names_list = getattr(self._world, "_path_names", [])
+        if isinstance(p, (int, np.integer)):
+            pid = int(p)
+            if pid < 0 or pid >= len(path_names_list):
+                raise IndexError(f"Path index {pid} out of range for {len(path_names_list)} compiled paths.")
+            return pid, " -> ".join(path_names_list[pid])
+        if isinstance(p, Demand):
+            d = self._snapshot_demand(p.id)
+            if d.path_id is None:
+                raise ValueError(f"Demand #{d.id} has no compiled path_id.")
+            return d.path_id, " -> ".join(path_names_list[d.path_id])
+        pref = p if isinstance(p, PathRef) else self.path(p)
+        key = tuple(pref.link_names)
+        if key not in self._path_index:
+            raise KeyError(f"Path {list(key)!r} is not among the compiled demand paths.")
+        pid = self._path_index[key]
+        return pid, " -> ".join(key)
+
+    def path_flow_variable(self, paths=None, interval=None, initial=None, lower=0.0, upper=None):
+        """Build an optimization variable block over time-dependent path departure flow rates.
+
+        Requires ``route_choice="path"``.
+        Cannot be combined in the same ``Objective`` or ``Problem`` with a ``Demand`` ``"flow"`` parameter targeting any of the same compiled ``path_id`` values.
+
+        Parameters
+        ----------
+        paths : sequence[int | Demand | PathRef | sequence[Link | str]] or None, optional
+            Subset of distinct compiled paths to optimize (duplicate path specifications raise ``ValueError``).
+            None (default) selects all compiled paths in order.
+        interval : float or None, optional
+            Piecewise-constant discretization interval (s).
+            Must be a positive integer multiple of ``deltat``.
+            None (default) uses one variable per simulation timestep (``step_size = 1``).
+        initial : float or array_like or None, optional
+            Initial departure flow rate (veh/s).
+            None (default) initializes each block to the mean of the compiled base ``path_demand_rate`` over the timesteps in that block.
+            When ``interval`` does not align with demand window boundaries ``[t_start, t_end)``, block-averaging conserves total demand volume while replacing instantaneous departure rates within straddling blocks by their block mean.
+        lower : float or None, optional
+            Lower bound (veh/s), applied by projection during optimization.
+            Default 0.0.
+        upper : float or None, optional
+            Upper bound (veh/s).
+
+        Returns
+        -------
+        PathFlowVariable
+        """
+        if self.route_choice != "path" or self._config.path_config is None:
+            raise ValueError("path_flow_variable() requires a World compiled with route_choice='path'.")
+        n_total = int(self._config.path_config.n_paths)
+        if n_total == 0:
+            raise ValueError("No demand paths were registered in the compiled World.")
+        if paths is None:
+            targets = list(range(n_total))
+        else:
+            if isinstance(paths, (str, bytes)):
+                raise ValueError(f"paths must be a sequence of path specifications, not a string ({paths!r}).")
+            targets = list(paths)
+        if len(targets) == 0:
+            raise ValueError("paths must select at least one path.")
+        ids = []
+        labels = []
+        seen_pids = set()
+        for t in targets:
+            pid, lbl = self._resolve_compiled_path(t)
+            if pid in seen_pids:
+                raise ValueError(f"Duplicate path specification in paths: path_id={pid} ({lbl}).")
+            seen_pids.add(pid)
+            ids.append(pid)
+            labels.append(lbl)
+        tsize = int(self._config.tsize)
+        if interval is None:
+            step_size = 1
+        else:
+            dt = float(self._config.deltat)
+            val = float(interval)
+            if val <= 0:
+                raise ValueError(f"interval must be positive, got {interval}.")
+            rounded = int(round(val / dt))
+            if rounded < 1 or abs(val - rounded * dt) > 1e-6 * max(dt, 1.0):
+                raise ValueError(
+                    f"interval ({interval} s) must be a positive integer multiple of deltat ({dt} s)."
+                )
+            step_size = rounded
+        n_steps = int(np.ceil(tsize / step_size))
+        return PathFlowVariable(
+            path_ids=tuple(ids),
+            n_steps=n_steps,
+            step_size=step_size,
+            tsize=tsize,
+            path_names=tuple(labels),
+            initial=initial,
+            lower=lower,
+            upper=upper,
+        )
 
     def variable(self, shape, initial, inject, name="custom", lower=None, upper=None):
         """Build a user-defined variable with a custom injection into Params.
