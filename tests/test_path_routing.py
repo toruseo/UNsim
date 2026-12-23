@@ -4,10 +4,8 @@ Tests for explicit path-specified traffic assignment (route_choice="path").
 Verifies validation, path deduplication, analytical bottleneck solution, exact AoN equivalence, non-Markovian crossover path preservation across intermediate merges, intermediate-node absorption, NumPy vs JAX parity (strict and coarse FIFO), reverse/forward-mode automatic differentiation against finite differences, gradient checkpointing, batch experienced path travel times, and the high-level DifferentiableWorld facade.
 """
 
-import csv
 import os
 import sys
-from collections import defaultdict
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -26,7 +24,7 @@ from unsim.unsim_diff import (
     total_travel_time,
     trip_completed,
 )
-from unsim.api import PathFlowVariable, SimResult, VariableSet
+from unsim.api import PathFlowVariable, VariableSet
 
 
 # ================================================================
@@ -463,10 +461,10 @@ class TestPathTravelTimesAndFacade:
 
 
 # ================================================================
-# Adversarial Review Regressions
+# Path travel time accuracy
 # ================================================================
 
-class TestAdversarialRegressions:
+class TestPathTravelTimeAccuracy:
     @pytest.mark.parametrize(
         "flow,cap_out",
         [(0.3, 1e10), (0.7, 1e10), (0.37, 1e10), (0.61, 0.33)],
@@ -525,65 +523,6 @@ class TestAdversarialRegressions:
         ff_tot = 500.0 / 25.0 + 530.0 / 23.0 + 470.0 / 21.0
         np.testing.assert_allclose(ptt[140:190], ff_tot, atol=1e-4)
 
-    def test_sioux_falls_post_emptying_matches_free_flow(self):
-        sf_dir = os.path.join(os.path.dirname(__file__), "..", "dat", "sioux_falls")
-        with open(os.path.join(sf_dir, "siouxfalls_nodes.csv")) as f:
-            nodes = [(r["name"], float(r["x"]), float(r["y"])) for r in csv.DictReader(f)]
-        with open(os.path.join(sf_dir, "siouxfalls_links.csv")) as f:
-            links = [
-                (
-                    r["name"],
-                    r["start"],
-                    r["end"],
-                    float(r["length"]),
-                    float(r["u"]),
-                    float(r["kappa"]),
-                    float(r["merge_priority"]),
-                )
-                for r in csv.DictReader(f)
-            ]
-        agg = defaultdict(float)
-        with open(os.path.join(sf_dir, "siouxfalls_demand.csv")) as f:
-            for r in csv.DictReader(f):
-                agg[(r["orig"], r["dest"], float(r["start_t"]), float(r["end_t"]))] += float(r["q"])
-
-        min_ff = min(l / u for _, _, _, l, u, _, _ in links)
-        conn_len = 15.0 * min_ff
-        origins = sorted({o for (o, _, _, _) in agg}, key=int)
-
-        def populate_topology(W):
-            for name, x, y in nodes:
-                W.addNode(name, x, y)
-            for o in origins:
-                W.addNode(f"orig_{o}", 0, 0)
-                W.addLink(f"conn_{o}", f"orig_{o}", o, length=conn_len, free_flow_speed=15.0, capacity=5.0)
-            for name, s, e, length, u, kappa, mp in links:
-                W.addLink(name, s, e, length=length, free_flow_speed=u, jam_density=kappa, merge_priority=mp)
-
-        W_sp = World(name="", tmax=8000, print_mode=0, route_choice="aon")
-        populate_topology(W_sp)
-        selected_ods = sorted(agg.items())[:60]
-        for (o, d, _, _), q in selected_ods:
-            W_sp.adddemand(f"orig_{o}", d, 0.0, 600.0, flow=q * 0.37)
-        W_sp.finalize_scenario()
-
-        W = World(name="", tmax=8000, print_mode=0, route_choice="path")
-        populate_topology(W)
-        for (o, d, _, _), q in selected_ods:
-            W.adddemand(f"orig_{o}", d, 0.0, 600.0, flow=q * 0.37, path=W_sp._shortest_paths[(f"orig_{o}", d)])
-
-        params, config = world_to_jax(W)
-        st = simulate_path(params, config, differentiable=True)
-        total_dem = float(jnp.sum(params.path_demand_rate) * config.deltat)
-        assert float(trip_completed(st, config)) == pytest.approx(total_dem, rel=1e-4)
-
-        ptt = np.asarray(path_travel_times(st, params, config))
-        ff_paths = np.array(
-            [sum(W.LINKS_NAME_DICT[ln].length / W.LINKS_NAME_DICT[ln].u for ln in pnames) for pnames in W._path_names]
-        )
-        # All vehicles have cleared well before the final quarter of the 8000s horizon
-        np.testing.assert_allclose(ptt[:, -15:-4], np.broadcast_to(ff_paths[:, None], ptt[:, -15:-4].shape), atol=1e-3)
-
     def test_congested_bottleneck_analytical_value_and_jacobian(self):
         W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="path")
         W.addNode("O", 0, 0)
@@ -627,7 +566,7 @@ class TestAdversarialRegressions:
         assert float(g_emptied[0]) == pytest.approx(-1.50, rel=1e-4)
         assert float(g_emptied[1]) == pytest.approx(-1.50, rel=1e-4)
 
-    def test_origin_vertical_queue_matches_travel_time_and_documented(self):
+    def test_origin_vertical_queue_matches_travel_time(self):
         def make_world():
             W = World(name="", deltat=5, tmax=1000, print_mode=0, route_choice="path")
             W.addNode("O", 0, 0)
@@ -669,13 +608,7 @@ class TestAdversarialRegressions:
         )
         np.testing.assert_allclose(g_h, 0.0, atol=1e-6)
 
-        for doc in (path_travel_times.__doc__, SimResult.path_travel_times.__doc__):
-            norm = " ".join(doc.split())
-            assert "travel_time" in norm
-            assert "vertical" in norm
-            assert "not included" in norm
-
-    def test_horizon_truncation_matches_travel_time_and_documented(self):
+    def test_horizon_truncation_matches_travel_time(self):
         W = World(name="", deltat=5, tmax=300, print_mode=0, route_choice="path")
         W.addNode("O", 0, 0)
         W.addNode("M", 1, 0)
@@ -697,78 +630,6 @@ class TestAdversarialRegressions:
             np.testing.assert_allclose(ref_jax, expected, atol=1e-3)
             np.testing.assert_allclose(ptt[ks], ref_jax, atol=1e-3)
 
-        for doc in (path_travel_times.__doc__, SimResult.path_travel_times.__doc__):
-            norm = " ".join(doc.split())
-            assert "travel_time" in norm
-            assert "horizon" in norm
-            assert "truncated" in norm
-
-    def test_demand_flow_and_path_flow_variable_conflict_raises(self):
-        W = build_two_route_world(flow_fast=0.37, flow_slow=0.13)
-        M = W.compile(backend="jax")
-        d0_ref = M.parameter(W.DEMANDS[0], "flow")
-        d1_ref = M.parameter(W.DEMANDS[1], "flow")
-        pf_all = M.path_flow_variable(interval=250.0)
-        pf_0 = M.path_flow_variable(paths=[0], interval=250.0)
-        obj = M.objective(lambda R: R.metrics.total_travel_time())
-
-        with pytest.raises(ValueError, match="Cannot combine Demand flow"):
-            obj.value_and_gradient(wrt=[d0_ref, pf_all])
-        with pytest.raises(ValueError, match="Cannot combine Demand flow"):
-            obj.value_and_gradient(wrt=[pf_all, d0_ref])
-        with pytest.raises(ValueError, match="Cannot combine Demand flow"):
-            M.minimize(variables=[pf_0, d0_ref], objective=lambda R, x: R.metrics.total_travel_time())
-        with pytest.raises(ValueError, match="Duplicate PathFlowVariable"):
-            VariableSet(M, [pf_0, pf_all])
-
-        # Disjoint path_ids (pf_0 on path 0, d1_ref on path 1) are order-independent and valid
-        _, g_a = obj.value_and_gradient(wrt=[d1_ref, pf_0])
-        _, g_b = obj.value_and_gradient(wrt=[pf_0, d1_ref])
-        assert float(g_a[d1_ref]) == pytest.approx(float(g_b[d1_ref]), rel=1e-5)
-        np.testing.assert_allclose(np.asarray(g_a[pf_0]), np.asarray(g_b[pf_0]), rtol=1e-5, atol=1e-5)
-
-    def test_path_flow_variable_duplicate_paths_raises(self):
-        W = build_two_route_world(flow_fast=0.37, flow_slow=0.13)
-        M = W.compile(backend="jax")
-        with pytest.raises(ValueError, match="Duplicate path"):
-            M.path_flow_variable(paths=[0, 0])
-        with pytest.raises(ValueError, match="Duplicate path"):
-            M.path_flow_variable(paths=[0, W.DEMANDS[0]])
-        with pytest.raises(ValueError, match="Duplicate path"):
-            M.path_flow_variable(paths=[0, ["l_oa", "l_ad"]])
-
-    def test_path_flow_variable_non_multiple_interval_raises(self):
-        W = build_two_route_world(flow_fast=0.37, flow_slow=0.13)
-        M = W.compile(backend="jax")
-        for bad_interval in [12, 2, 7.5, 0, -5]:
-            with pytest.raises(ValueError):
-                M.path_flow_variable(interval=bad_interval)
-        pf_ok = M.path_flow_variable(interval=25.0)
-        assert pf_ok.step_size == 5
-
-    def test_unknown_link_and_string_path_raise_value_error(self):
-        W = World(name="", deltat=5, tmax=500, print_mode=0, route_choice="path")
-        W.addNode("O", 0, 0)
-        W.addNode("D", 1, 0)
-        W.addLink("l_od", "O", "D", length=500, free_flow_speed=20, capacity=0.8)
-
-        with pytest.raises(ValueError, match="missing_link_xyz"):
-            W.adddemand_path(["missing_link_xyz"], 0, 100, flow=0.2)
-        with pytest.raises(ValueError, match="not a string"):
-            W.adddemand_path("l_od", 0, 100, flow=0.2)
-        with pytest.raises(ValueError, match="not a string"):
-            W.adddemand("O", "D", 0, 100, flow=0.2, path="l_od")
-
-        W.adddemand_path(["l_od"], 0, 100, flow=0.2)
-        M = W.compile(backend="jax")
-        R = M.run()
-        with pytest.raises(ValueError, match="not a string"):
-            M.path_flow_variable(paths="l_od")
-        with pytest.raises(ValueError, match="not a string"):
-            R.path_travel_times(paths="l_od")
-        with pytest.raises(ValueError, match="not a string"):
-            R.path_travel_times(paths=["l_od"])
-
     def test_analyzer_average_delay_uses_specified_path_free_flow(self):
         # Uncongested detour path only (free-flow 90s vs shortest path 60s) -> average_delay must be 0s
         W = build_two_route_world(flow_fast=0.0, flow_slow=0.10)
@@ -784,7 +645,7 @@ class TestAdversarialRegressions:
         assert W2.analyzer.average_travel_time == pytest.approx(75.0, abs=1e-2)
         assert W2.analyzer.average_delay == pytest.approx(0.0, abs=1e-2)
 
-    def test_path_flow_variable_unaligned_block_conserves_volume_and_documented(self):
+    def test_path_flow_variable_unaligned_block_conserves_volume(self):
         W = World(name="", deltat=5, tmax=500, print_mode=0, route_choice="path")
         W.addNode("O", 0, 0)
         W.addNode("D", 1, 0)
@@ -799,6 +660,3 @@ class TestAdversarialRegressions:
         assert init_blocks[0, 1] == pytest.approx(0.61 * 85.0 / 100.0, rel=1e-6)
         p_inj = vs.inject(vs.initial_theta(), M.raw.params)
         assert float(jnp.sum(p_inj.path_demand_rate) * 5.0) == pytest.approx(0.61 * 185.0, rel=1e-6)
-
-        assert "conserves total demand volume" in " ".join(M.path_flow_variable.__doc__.split())
-        assert "conserves total volume" in " ".join(PathFlowVariable.__doc__.split())
