@@ -27,7 +27,7 @@
 
 60000 vehicles travel through a 10 km grid network over 3 hours. 
 Dark colors indicate congestion (slow speeds). 
-The simulation wall-clock time was 5 seconds on a 2.0 GHz CPU in pure Python mode.
+The simulation time was 5 seconds on a 2.0 GHz CPU in pure Python mode.
 
 ### Autodiff-based large-scale optimization
 
@@ -38,7 +38,7 @@ The simulation wall-clock time was 5 seconds on a 2.0 GHz CPU in pure Python mod
 
 
 One million vehicles travel through the Chicago network (approximately 2500 links) over a 3-hour period.
-The simulation time for a single run was 0.2 seconds using a GPU.
+The simulation time for a single run was 0.2 seconds using a GPU or 2 seconds using CPU in JAX mode.
 
 Additionally, we solve a dynamic congestion pricing optimization problem on this network.
 The number of decision variables is 15000, corresponding to the number of links and tolling periods.
@@ -105,6 +105,7 @@ pip install unsim
 ```
 If you want to use JAX acceleration, install your preferred JAX build such as `jax[cpu]` and `jax[cuda13]`.
 The optimal installation depends on your hardware and software configuration, so please check the [JAX official document](https://docs.jax.dev/en/latest/installation.html).
+Recommended JAX version: v0.12.1 and later.
 
 ## Technical Note
 
