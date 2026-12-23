@@ -2,7 +2,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from unsim import *
 
-W = World(name="", deltat=10, tmax=6000, print_mode=1, auto_diverge=True)
+W = World(name="", deltat=10, tmax=6000, print_mode=1)
 
 NN = W.addNode("NN", 0, 1)
 EE = W.addNode("EE", 1, 0)
@@ -31,12 +31,10 @@ W.adddemand(EI, NO, 500, 3000, 0.6)
 W.exec_simulation()
 W.analyzer.print_simple_stats()
 
-W.analyzer.basic_analysis()
-
-W.analyzer.time_space_diagram(mode="N",links=[WNl, NEl, ESl, SWl], cmap="jet", vmax=1)
-W.analyzer.time_space_diagram(mode="k_norm",links=[WNl, NEl, ESl, SWl], cmap="jet", vmax=1)
-W.analyzer.time_space_diagram(mode="q_norm", links=[WNl, NEl, ESl, SWl], cmap="jet", vmax=1)
-W.analyzer.time_space_diagram(mode="v_norm", links=[WNl, NEl, ESl, SWl], cmap="jet", vmax=1)
+W.analyzer.time_space_diagram(mode="N", links=[WNl, NEl, ESl, SWl])
+W.analyzer.time_space_diagram(mode="k_norm", links=[WNl, NEl, ESl, SWl], cmap="jet")
+W.analyzer.time_space_diagram(mode="q_norm", links=[WNl, NEl, ESl, SWl], cmap="jet")
+W.analyzer.time_space_diagram(mode="v_norm", links=[WNl, NEl, ESl, SWl], cmap="jet")
 W.analyzer.network_average()
 
 fname = W.analyzer.network_anim()

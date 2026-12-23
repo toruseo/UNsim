@@ -6,7 +6,7 @@ Computes gradients of total travel time with respect to:
 - free-flow speed
 - merge priority
 
-The same analyses with the low-level JAX API are in example03d_differentiable_old.py.
+The same analyses with the low-level JAX API are in arxiv_v3/example03d_differentiable_old.py.
 """
 
 import sys, os
@@ -16,7 +16,7 @@ import jax.numpy as jnp
 
 # --- Build scenario (same API as non-differentiable version) ---
 
-W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="fix", duo_travel_time="instant")
+W = World(name="", deltat=5, tmax=2000, print_mode=0)
 W.addNode("orig1", 0, 0)
 W.addNode("orig2", 0, 2)
 W.addNode("merge", 1, 1)

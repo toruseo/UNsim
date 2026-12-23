@@ -1,12 +1,14 @@
 """
-Example: JAX differentiable simulation with DUO logit route choice.
+Example: JAX differentiable simulation with DUO logit route choice (low-level API).
+
+See example04_differentiable_routechoice.py for the same analyses with the object-oriented API.
 
 Computes gradients of several travel-time metrics with respect to the
 capacity (q*) of link "fast2":
-- TTT_all   : total travel time over all links
-- TTT_fast1 : total travel time on link "fast1"
-- TTT_fast2 : total travel time on link "fast2"
-- OD travel times for several departure times (orig -> dest)
+- TTT_all       : total travel time over all links
+- avg_TT_*      : average travel time on each link (fast1, fast2, slow1, slow2)
+- OD travel times for several departure times (orig -> dest, shortest path)
+- Path travel times along explicit fixed paths (fast and slow)
 
 Requires JAX: pip install jax[cpu]
 """
@@ -24,8 +26,7 @@ import jax.numpy as jnp
 
 def create_world_2routes():
     W = World(name="", deltat=5, tmax=4000, print_mode=0,
-              route_choice="duo_logit", duo_travel_time="instant")
-    W.LOGIT_TEMPERATURE = 60.0
+              route_choice="duo_logit", logit_scale=1/60)
     W.addNode("orig", 0, 0)
     W.addNode("mid1", 1, 1)
     W.addNode("mid2", 1, -1)
@@ -38,20 +39,6 @@ def create_world_2routes():
     W.adddemand("orig", "dest", 500, 2000, 0.2)
     return W
 
-
-# --- Python version (reference) ---
-
-"""
-W = create_world_2routes()
-W.exec_simulation()
-W.analyzer.print_simple_stats()
-W.analyzer.time_space_diagram(mode="k_norm", links=["fast1","fast2"])
-W.analyzer.time_space_diagram(mode="k_norm", links=["slow1","slow2"])
-show()
-W.analyzer.network(t=300)
-W.analyzer.network(t=800)
-show()
-"""
 
 # --- Convert to JAX and run DUO logit simulation ---
 
@@ -126,9 +113,12 @@ def avg_tt_of_cap(cap, link_id):
 
 cap0 = float(q_star_base[fast2_id])
 
-grad_ttt_all = float(jax.grad(ttt_all_of_cap)(cap0))
+grad_ttt_all_fn = jax.jit(jax.grad(ttt_all_of_cap))
+grad_avg_tt_fn = jax.jit(jax.grad(avg_tt_of_cap, argnums=0), static_argnums=1)
+
+grad_ttt_all = float(grad_ttt_all_fn(cap0))
 grad_avg_tt = {
-    lname: float(jax.grad(avg_tt_of_cap)(cap0, lid))
+    lname: float(grad_avg_tt_fn(cap0, lid))
     for lname, lid in avg_tt_targets
 }
 
@@ -148,7 +138,7 @@ def od_tt_of_cap(cap, t_dep):
     return travel_time_auto(orig_id, dest_id, t_dep, s, p, config)
 
 
-grad_od_tt_fn = jax.grad(od_tt_of_cap, argnums=0)
+grad_od_tt_fn = jax.jit(jax.grad(od_tt_of_cap, argnums=0))
 
 print(f"\nAD: d(OD_TT)/d(fast2.capacity)  (orig -> dest, shortest path)")
 print(f"  {'t_depart':>10}  {'TT (s)':>10}  {'dTT/dcap':>12}")
@@ -167,7 +157,7 @@ def path_tt_of_cap(cap, t_dep, path_link_ids):
     return travel_time(path_link_ids, t_dep, s, p, config)
 
 
-grad_path_tt_fn = jax.grad(path_tt_of_cap, argnums=0)
+grad_path_tt_fn = jax.jit(jax.grad(path_tt_of_cap, argnums=0), static_argnums=2)
 
 for path_name, path_ids in (("fast (fast1->fast2)", fast_path),
                             ("slow (slow1->slow2)", slow_path)):
@@ -224,6 +214,7 @@ print("  AD vs FiniteD: validation of all gradients (cap perturbation)")
 print(f"{'='*70}")
 
 
+@jax.jit
 def _sim_with_cap(cap):
     return simulate_duo(_replace_fast2_cap(cap), config)
 
