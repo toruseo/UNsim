@@ -7,7 +7,7 @@ method that estimates the gradient with only 2 function evaluations
 per iteration, regardless of dimensionality.
 
 Usage:
-  python examples/example12d_toll_spsa.py
+  python examples/arxiv_v3/example12d_toll_spsa.py
 
 Environment variables:
   PEAK_FACTOR : peak demand multiplier (default 1.5)

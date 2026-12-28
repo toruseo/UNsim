@@ -868,12 +868,15 @@ class Objective:
         Function mapping a SimResult to a JAX scalar, e.g. ``lambda R: R.metrics.total_travel_time()``.
     checkpoint_every : int or None, optional
         Gradient checkpointing segment length passed to the core simulator.
+    grad_damping : float, optional
+        Damping of the derivatives (see ``DifferentiableWorld.run``).
     """
 
-    def __init__(self, model, fn, checkpoint_every=None):
+    def __init__(self, model, fn, checkpoint_every=None, grad_damping=1.0):
         self._model = model
         self._fn = fn
         self._checkpoint_every = checkpoint_every
+        self._grad_damping = grad_damping
 
     def value(self):
         """Evaluate the objective at the base parameters.
@@ -889,10 +892,11 @@ class Objective:
         model = self._model
         fn = self._fn
         checkpoint_every = self._checkpoint_every
+        grad_damping = self._grad_damping
 
         def loss(theta):
             p = varset.inject(theta, model._params)
-            state = model._simulate(p, model._config, differentiable=True, checkpoint_every=checkpoint_every)
+            state = model._run_core(p, True, checkpoint_every, grad_damping)
             return fn(SimResult(state, p, model))
 
         return loss
@@ -1029,13 +1033,16 @@ class Problem:
         Function ``(result, x) -> JAX scalar`` where ``x`` maps each variable to its current value array.
     checkpoint_every : int or None, optional
         Gradient checkpointing segment length.
+    grad_damping : float, optional
+        Damping of the derivatives (see ``DifferentiableWorld.run``).
     """
 
-    def __init__(self, model, variables, objective, checkpoint_every=None):
+    def __init__(self, model, variables, objective, checkpoint_every=None, grad_damping=1.0):
         self._model = model
         self._variables = list(variables)
         self._objective = objective
         self._checkpoint_every = checkpoint_every
+        self._grad_damping = grad_damping
         self._varset = VariableSet(model, self._variables)
 
     def _make_loss(self):
@@ -1044,10 +1051,11 @@ class Problem:
         varset = self._varset
         objective = self._objective
         checkpoint_every = self._checkpoint_every
+        grad_damping = self._grad_damping
 
         def loss(theta):
             p = varset.inject(theta, model._params)
-            state = model._simulate(p, model._config, differentiable=True, checkpoint_every=checkpoint_every)
+            state = model._run_core(p, True, checkpoint_every, grad_damping)
             x = Gradients(varset.unflatten(theta))
             return objective(SimResult(state, p, model), x)
 
@@ -1181,6 +1189,28 @@ class DifferentiableWorld:
         else:
             self._simulate = core.simulate
 
+    def _run_core(self, params, differentiable, checkpoint_every, grad_damping):
+        """Run the core simulator of the model.
+
+        Parameters
+        ----------
+        params : Params
+        differentiable : bool
+        checkpoint_every : int or None
+        grad_damping : float
+            Passed to ``simulate_duo``; values other than 1.0 need DUO route choice.
+
+        Returns
+        -------
+        SimState
+        """
+        if grad_damping == 1.0:
+            return self._simulate(params, self._config, differentiable=differentiable, checkpoint_every=checkpoint_every)
+        if self._simulate is not core.simulate_duo:
+            raise ValueError("grad_damping is available only with DUO route choice")
+        return self._simulate(params, self._config, differentiable=differentiable, checkpoint_every=checkpoint_every,
+                              grad_damping=grad_damping)
+
     @staticmethod
     def _apply_intervals(W, params, config, route_sec, toll_sec):
         """Rediscretize route updates and/or tolls at user-specified intervals.
@@ -1254,7 +1284,7 @@ class DifferentiableWorld:
     # Public API
     # ------------------------------------------------------------
 
-    def run(self, differentiable=True, checkpoint_every=None):
+    def run(self, differentiable=True, checkpoint_every=None, grad_damping=1.0):
         """Run the simulation with the compiled parameters.
 
         Parameters
@@ -1264,12 +1294,16 @@ class DifferentiableWorld:
             If False, use the faster forward-only path (not compatible with reverse-mode AD).
         checkpoint_every : int or None, optional
             Gradient checkpointing segment length (see core simulators).
+        grad_damping : float, optional
+            Factor in [0, 1] of the derivatives of the link supplies and of the link travel times of the route choice (DUO route choice only; see ``unsim_diff.simulate_duo``).
+            The simulation result does not depend on it.
+            Keep 1.0 (default, exact derivatives) unless the gradients explode in deep congestion: with a value below 1 the gradients are not the derivatives of the simulation, and they are not guaranteed to be descent directions.
 
         Returns
         -------
         SimResult
         """
-        state = self._simulate(self._params, self._config, differentiable=differentiable, checkpoint_every=checkpoint_every)
+        state = self._run_core(self._params, differentiable, checkpoint_every, grad_damping)
         return SimResult(state, self._params, self)
 
     def parameter(self, entity, field):
@@ -1530,7 +1564,7 @@ class DifferentiableWorld:
         """
         return CustomVariable(shape, initial, inject, name=name, lower=lower, upper=upper)
 
-    def minimize(self, variables, objective, checkpoint_every=None):
+    def minimize(self, variables, objective, checkpoint_every=None, grad_damping=1.0):
         """Build an optimization problem over selected variables.
 
         Parameters
@@ -1541,14 +1575,16 @@ class DifferentiableWorld:
             Function ``(result, x) -> JAX scalar`` where ``x`` maps each variable to its current value array.
         checkpoint_every : int or None, optional
             Gradient checkpointing segment length.
+        grad_damping : float, optional
+            Damping of the derivatives; keep 1.0 unless the gradients explode (see ``run``).
 
         Returns
         -------
         Problem
         """
-        return Problem(self, variables, objective, checkpoint_every=checkpoint_every)
+        return Problem(self, variables, objective, checkpoint_every=checkpoint_every, grad_damping=grad_damping)
 
-    def objective(self, fn, checkpoint_every=None):
+    def objective(self, fn, checkpoint_every=None, grad_damping=1.0):
         """Build an Objective from a function of a SimResult.
 
         Parameters
@@ -1557,12 +1593,14 @@ class DifferentiableWorld:
             Maps a SimResult to a JAX scalar.
         checkpoint_every : int or None, optional
             Gradient checkpointing segment length.
+        grad_damping : float, optional
+            Damping of the derivatives; keep 1.0 unless the gradients explode (see ``run``).
 
         Returns
         -------
         Objective
         """
-        return Objective(self, fn, checkpoint_every=checkpoint_every)
+        return Objective(self, fn, checkpoint_every=checkpoint_every, grad_damping=grad_damping)
 
     @property
     def raw(self):

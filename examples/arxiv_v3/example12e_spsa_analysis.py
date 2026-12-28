@@ -5,7 +5,7 @@ Loads toll_spsa.npz, runs baseline and tolled simulations,
 and generates comparison plots.
 
 Usage:
-  python examples/example12c_toll_analysis.py
+  python examples/arxiv_v3/example12e_spsa_analysis.py
 """
 import sys, os
 import numpy as np

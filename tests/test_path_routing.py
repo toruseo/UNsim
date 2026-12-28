@@ -590,9 +590,7 @@ class TestPathTravelTimeAccuracy:
                 )
             )
             np.testing.assert_allclose(ptt, 40.0, atol=1e-4)
-            # Active first-link entry window [0, 400) (steps 0..79): 100 veh discharge at 0.25 veh/s
-            np.testing.assert_allclose(ref_jax[:80], 40.0, atol=1e-4)
-            np.testing.assert_allclose(ptt[:80], ref_jax[:80], atol=1e-4)
+            np.testing.assert_allclose(ref_jax, 40.0, atol=1e-4)
 
         ref_an = np.array([W_np.analyzer.travel_time("O", "D", 5.0 * k, path=["l1", "l2"]) for k in range(80)])
         np.testing.assert_allclose(ref_an, 40.0, atol=1e-4)

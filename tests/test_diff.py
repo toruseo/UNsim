@@ -1027,7 +1027,7 @@ def _build_merge_np(u=(20.0, 20.0, 20.0), mp1=1.0, extra=(0.0, 0.0), q=(0.45, 0.
 def _merge_np_objectives(W):
     """[TTT, TTT of link1..3, TT(orig1 -> dest, t=100), TT(orig2 -> dest, t=500)] of the float64 Python model.
 
-    Travel times use the conventions of link_exit_time (linear interpolation, searchsorted side='right').
+    Travel times use the conventions of link_exit_time (linear interpolation, searchsorted side='left').
     """
     W.exec_simulation()
     dt, tsize = W.DELTAT, W.TSIZE
@@ -1043,7 +1043,7 @@ def _merge_np_objectives(W):
         return a[i] * (1.0 - (fi - i)) + a[i + 1] * (fi - i)
 
     def invert(a, v):
-        idx = min(max(int(np.searchsorted(a, v, side="right")), 1), len(a) - 1)
+        idx = min(max(int(np.searchsorted(a, v, side="left")), 1), len(a) - 1)
         frac = min(max((v - a[idx - 1]) / max(a[idx] - a[idx - 1], 1e-10), 0.0), 1.0)
         return min(max(idx - 1 + frac, 0.0), len(a) - 1.0)
 
@@ -1386,3 +1386,35 @@ class TestFloat64:
     def test_invalid_dtype(self):
         with pytest.raises(ValueError):
             world_to_jax(_build_merge_regression(), dtype="float16")
+
+
+class TestGradDamping:
+    """simulate_duo(grad_damping=...) changes the derivatives only."""
+
+    def test_state_unchanged_and_gradient_damped(self):
+        from unsim.unsim_diff import simulate_duo
+        W = World(name="", deltat=5, tmax=2000, print_mode=0, route_choice="duo_logit", logit_temperature=60)
+        W.addNode("orig", 0, 0)
+        W.addNode("mid1", 0.5, 0)
+        W.addNode("mid2", 0.5, 1)
+        W.addNode("dest", 1, 1)
+        W.addLink("l1", "orig", "mid1", length=1000, free_flow_speed=20, jam_density=0.2)
+        W.addLink("l2", "orig", "mid2", length=1500, free_flow_speed=20, jam_density=0.2)
+        W.addLink("l3", "mid1", "dest", length=1000, free_flow_speed=10, jam_density=0.2)
+        W.addLink("l4", "mid2", "dest", length=1000, free_flow_speed=20, jam_density=0.2)
+        W.adddemand("orig", "dest", 0, 500, 0.6)
+        params, config = world_to_jax(W)
+
+        def grad(damping):
+            return np.array(jax.grad(lambda p: total_travel_time(
+                simulate_duo(p, config, grad_damping=damping), config))(params).u)
+
+        exact = simulate_duo(params, config)
+        damped = simulate_duo(params, config, grad_damping=0.0)
+        assert np.array_equal(np.array(exact.cum_arrival), np.array(damped.cum_arrival))
+        assert np.array_equal(np.array(exact.cum_departure), np.array(damped.cum_departure))
+        g_exact, g_cut = grad(1.0), grad(0.0)
+        assert np.all(np.isfinite(g_cut)) and np.abs(g_cut).max() > 0
+        assert not np.allclose(g_exact, g_cut, rtol=1e-3)
+        with pytest.raises(ValueError):
+            simulate_duo(params, config, grad_damping=1.5)

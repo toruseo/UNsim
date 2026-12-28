@@ -1,5 +1,5 @@
 """
-General utilities for UXsim.
+General utilities for UNsim.
 """
 
 import warnings

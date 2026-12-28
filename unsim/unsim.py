@@ -2426,7 +2426,7 @@ class World:
             None runs to completion.
         route_update_interval : int or None
             Update shortest paths every N timesteps.
-            None defaults to max(1, int(120 / DELTAT)) (~2 minute interval).
+            None defaults to max(1, int(300 / DELTAT)) (~5 minute interval).
         """
         if duration_t is not None:
             t_end = min(s.T + int(duration_t / s.DELTAT), s.TSIZE)

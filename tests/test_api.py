@@ -306,6 +306,19 @@ class TestCompilation:
         _, grad = M.objective(lambda R: R.metrics.total_travel_time()).value_and_gradient(wrt=[u1])
         assert np.isfinite(float(grad[u1]))
 
+    def test_grad_damping_matches_core(self):
+        from unsim.unsim_diff import simulate_duo
+        W = build_merge_world()
+        W.ROUTE_CHOICE = "duo_logit"
+        M = W.compile(backend="jax")
+        u1 = M.parameter("link1", "free_flow_speed")
+        _, grad = M.objective(lambda R: R.metrics.total_travel_time(), grad_damping=0.5).value_and_gradient(wrt=[u1])
+        p, c = M.raw.params, M.raw.config
+        ref = jax.grad(lambda q: total_travel_time(simulate_duo(q, c, grad_damping=0.5), c))(p).u[0]
+        assert float(grad[u1]) == pytest.approx(float(ref), rel=1e-5)
+        with pytest.raises(ValueError):
+            build_merge_world().compile(backend="jax").run(grad_damping=0.5)
+
     def test_parameter_ref_equality(self):
         M = build_merge_world().compile(backend="jax")
         r1 = M.parameter("link1", "free_flow_speed")
