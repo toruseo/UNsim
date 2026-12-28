@@ -1,4 +1,4 @@
-<img align="center"><img alt="UXsim Logo" src="https://github.com/toruseo/UNsim/blob/main/docs/artworks/svg/unsim-hero-white.svg"></img>
+<img align="center"><img alt="UNsim Logo" src="https://raw.githubusercontent.com/UXsim-dev/artworks/refs/heads/main/unsim/svg/unsim-hero-white.svg"></img>
 
 # UNsim: Python/JAX traffic simulator with AutoDiff
 

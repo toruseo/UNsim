@@ -39,7 +39,7 @@ html_static_path = ["_static"]
 # Sidebar logo (without title text) is set in _templates/sidebar/brand.html
 templates_path = ["_templates"]
 
-html_favicon = "https://raw.githubusercontent.com/toruseo/UNsim/refs/heads/main/docs/artworks/png/unsim-icon-transparent-light%402x.png"
+html_favicon = "https://raw.githubusercontent.com/UXsim-dev/artworks/refs/heads/main/unsim/png/unsim-icon-transparent-light%402x.png"
 
 # Google Analytics
 html_js_files = [
