@@ -1275,7 +1275,7 @@ class TestTieConvention:
             n = s.cum_arrival[:, :config.tsize] - s.cum_departure[:, :config.tsize]
             return jnp.concatenate([total_travel_time(s, config)[None], jnp.sum(n, axis=1) * config.deltat])
 
-        ad = np.asarray(jax.jacrev(f)(jnp.zeros(3, jnp.float32)))
+        ad = np.asarray(jax.jit(jax.jacrev(f))(jnp.zeros(3, jnp.float32)))
         eps = 1e-6
         f0 = objectives_np(build())
         for k, (param, key) in enumerate([("q1", "dq1"), ("q2", "dq2"), ("alpha1", "dmp1")]):
@@ -1405,15 +1405,18 @@ class TestGradDamping:
         W.adddemand("orig", "dest", 0, 500, 0.6)
         params, config = world_to_jax(W)
 
-        def grad(damping):
-            return np.array(jax.grad(lambda p: total_travel_time(
-                simulate_duo(p, config, grad_damping=damping), config))(params).u)
+        def grad_and_state(damping):
+            """Gradient of TTT w.r.t. u and the cumulative counts of the same run, so that one compilation gives both."""
+            def loss(p):
+                state = simulate_duo(p, config, grad_damping=damping)
+                return total_travel_time(state, config), (state.cum_arrival, state.cum_departure)
+            g, state = jax.jit(jax.grad(loss, has_aux=True))(params)
+            return np.array(g.u), state
 
-        exact = simulate_duo(params, config)
-        damped = simulate_duo(params, config, grad_damping=0.0)
-        assert np.array_equal(np.array(exact.cum_arrival), np.array(damped.cum_arrival))
-        assert np.array_equal(np.array(exact.cum_departure), np.array(damped.cum_departure))
-        g_exact, g_cut = grad(1.0), grad(0.0)
+        g_exact, exact = grad_and_state(1.0)
+        g_cut, damped = grad_and_state(0.0)
+        assert np.array_equal(np.array(exact[0]), np.array(damped[0]))
+        assert np.array_equal(np.array(exact[1]), np.array(damped[1]))
         assert np.all(np.isfinite(g_cut)) and np.abs(g_cut).max() > 0
         assert not np.allclose(g_exact, g_cut, rtol=1e-3)
         with pytest.raises(ValueError):

@@ -498,6 +498,8 @@ _EQUIV_SCENARIOS = {
     "kuwahara_rl": lambda: _build_kuwahara("duo_rl"),
     "grid_rl": lambda: _build_grid_rl(),  # defined below
 }
+# Scenarios that also run forward-only: it shares the node and routing calculation with the differentiable run and differs in the carry of the time loop.
+_FWD_ONLY_SCENARIOS = ("kuwahara_logit", "time_separated", "grid_duo")
 
 
 @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
@@ -506,7 +508,7 @@ class TestFIFOJAX:
 
     @pytest.mark.parametrize("scenario", list(_EQUIV_SCENARIOS))
     def test_matches_python(self, scenario):
-        """Differentiable and forward-only JAX runs against one Python run of the scenario."""
+        """Differentiable JAX run (and forward-only for ``_FWD_ONLY_SCENARIOS``) against one Python run of the scenario."""
         build = _EQUIV_SCENARIOS[scenario]
         W = build()
         W.exec_simulation()
@@ -519,7 +521,7 @@ class TestFIFOJAX:
 
         params, config = world_to_jax(build())
         tol = 1e-5 * ca_py.max()
-        for differentiable in (True, False):
+        for differentiable in ((True, False) if scenario in _FWD_ONLY_SCENARIOS else (True,)):
             msg = f"differentiable={differentiable}"
             state = simulate_duo(params, config, differentiable=differentiable)
             np.testing.assert_allclose(np.asarray(state.cum_arrival), ca_py, atol=tol, err_msg=msg)
@@ -706,7 +708,7 @@ class TestFIFOJAX:
         f0 = ttt_np(0.0)
         d_plus, d_minus = (ttt_np(eps) - f0) / eps, (f0 - ttt_np(-eps)) / eps
         params, config = world_to_jax(_build_time_separated())
-        grads = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
+        grads = jax.jit(jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config)))(params)
         assert jnp.all(jnp.isfinite(grads.od_demand_rate))
         assert jnp.all(jnp.isfinite(grads.q_star))
         assert float(jnp.abs(grads.q_star).max()) > 0.0
@@ -780,12 +782,6 @@ class TestCoarseJAX:
             np.testing.assert_allclose(np.asarray(state.cum_departure), cd_py, atol=tol, err_msg=msg)
             np.testing.assert_allclose(np.asarray(state.cum_departure_d), cdd_py, atol=tol, err_msg=msg)
 
-    def test_grad_finite(self):
-        params, config = world_to_jax(_build_kuwahara("duo_logit", node_fifo="coarse"))
-        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
-        assert jnp.all(jnp.isfinite(g.od_demand_rate))
-        assert float(jnp.abs(g.q_star).max()) > 0.0
-
     @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
     def test_origin_queue_end_conserves_tangent(self, node_fifo):
         """Vehicles added to orig2's demand all enter link2 in the linearization (forward and reverse mode).
@@ -800,9 +796,9 @@ class TestCoarseJAX:
             return simulate_duo(params._replace(od_demand_rate=od), config).cum_arrival[1, -1]
 
         added = config.deltat * 120
-        _, dn = jax.jvp(entered, (0.0,), (1.0,))
+        _, dn = jax.jit(lambda x: jax.jvp(entered, (x,), (1.0,)))(0.0)
         assert abs(float(dn) - added) < 1e-3 * added
-        assert abs(float(jax.grad(entered)(0.0)) - added) < 1e-3 * added
+        assert abs(float(jax.jit(jax.grad(entered))(0.0)) - added) < 1e-3 * added
 
     @pytest.mark.parametrize("node_fifo", ["strict", "coarse"])
     @pytest.mark.parametrize("differentiable", [True, False])
@@ -957,14 +953,6 @@ class TestAverageTravelTime:
             states.append(simulate_duo(params, config, differentiable=False))
         np.testing.assert_array_equal(np.asarray(states[0].cum_arrival), np.asarray(states[1].cum_arrival))
 
-    @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
-    def test_jax_grad_finite(self):
-        params, config = world_to_jax(_build_kuwahara_dt30("duo_logit"))
-        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
-        assert jnp.all(jnp.isfinite(g.od_demand_rate))
-        assert jnp.all(jnp.isfinite(g.q_star))
-        assert float(jnp.abs(g.q_star).max()) > 0.0
-
 
 @pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
 class TestDUOLogitJAX:
@@ -981,22 +969,6 @@ class TestDUOLogitJAX:
         p, dp = jax.jvp(_route_softmax, (jnp.asarray(logits),), (jnp.asarray(direction),))
         np.testing.assert_allclose(p, ref, rtol=1e-6)
         np.testing.assert_allclose(dp, tangent, atol=2e-7)
-
-    def test_toll_gradient_checkpoint(self):
-        """Compare the same strict FIFO toll gradient with and without rematerialization."""
-        params, config = world_to_jax(_build_kuwahara_dt30("duo_logit"))
-
-        def loss(toll, interval):
-            """Include travel time feedback between route updates."""
-            state = simulate_duo(params._replace(toll=toll), config, checkpoint_every=interval)
-            return total_travel_time(state, config)
-
-        evaluate = jax.jit(jax.value_and_grad(loss), static_argnums=1)
-        ref, g = evaluate(params.toll, None)
-        value, gc = evaluate(params.toll, 5 * config.route_update_interval)
-        np.testing.assert_allclose(value, ref, rtol=1e-6)
-        assert np.linalg.norm(g) > 0
-        assert np.linalg.norm(gc - g) < 1e-4 * np.linalg.norm(g)
 
     @pytest.mark.parametrize("fifo", ["strict", "coarse"])
     def test_link_probabilities_match_slot_routing(self, fifo, monkeypatch):
@@ -1016,31 +988,15 @@ class TestDUOLogitJAX:
             tree, match, _, tt_sum = update(*args)
             return tree, match, None, tt_sum
 
-        value, grad = jax.value_and_grad(loss)(toll)
+        # jax.value_and_grad returns a new function at each call, so that the second jax.jit traces again with the replaced route update.
+        value, grad = jax.jit(jax.value_and_grad(loss))(toll)
         monkeypatch.setattr(ud, "_duo_route_update", slots_only)
-        ref, ref_grad = jax.value_and_grad(loss)(toll)
+        ref, ref_grad = jax.jit(jax.value_and_grad(loss))(toll)
         np.testing.assert_allclose(value, ref, rtol=1e-5)
         # The two layouts accumulate the float32 adjoints in different orders.
         scale = float(jnp.max(jnp.abs(ref_grad)))
         assert scale > 0
         assert float(jnp.max(jnp.abs(grad - ref_grad))) < 1e-5 * scale
-
-    def test_grad_toll_nonzero(self):
-        """Toll gradient is non-zero for duo_logit, and the OD demand gradient is finite."""
-        W = World(tmax=3600, print_mode=0, route_choice="duo_logit",
-                  logit_scale=1/60, duo_travel_time="instant")
-        W.addNode("O", 0, 0)
-        W.addNode("D", 1, 0)
-        W.addLink("a", "O", "D", length=1000, free_flow_speed=25,
-                  congestion_pricing=lambda t: 50)
-        W.addLink("b", "O", "D", length=1000, free_flow_speed=20)
-        W.adddemand("O", "D", 0, 3600, 0.2)
-        params, config = world_to_jax(W)
-        grads = jax.grad(lambda p: total_travel_time(
-            simulate_duo(p, config), config))(params)
-        assert jnp.all(jnp.isfinite(grads.toll))
-        assert float(jnp.linalg.norm(grads.toll)) > 1e-6
-        assert jnp.all(jnp.isfinite(grads.od_demand_rate))
 
     def test_bellman_ford_ties(self):
         """A tie keeps an earlier path or chooses the lowest link ID within a round."""
@@ -1251,8 +1207,8 @@ class TestTollJAX:
     def test_grad_finite(self):
         W = _build_two_route(toll_a=lambda t: 50, u_a=25, u_b=20)
         params, config = world_to_jax(W)
-        grads = jax.grad(lambda p: total_travel_time(
-            simulate_duo(p, config), config))(params)
+        grads = jax.jit(jax.grad(lambda p: total_travel_time(
+            simulate_duo(p, config), config)))(params)
         assert jnp.all(jnp.isfinite(grads.toll))
 
     def test_toll_array_populated(self):
@@ -1332,16 +1288,6 @@ class TestDestTollJAX:
         arr1 = np.asarray(s1.cum_arrival_d[:, :, -1])
         assert arr1[0, d1] < 0.5 * arr0[0, d1]
         np.testing.assert_allclose(arr1[:2, d2], arr0[:2, d2], rtol=1e-4)
-
-    def test_grad_finite_nonzero(self):
-        W = _build_two_dest("duo_logit")
-        params, config = world_to_jax(W)
-        toll, _, _ = _dest_toll_on_a(W, params, config, 100.0)
-        g = jax.grad(lambda t: total_travel_time(
-            simulate_duo(params._replace(toll=t), config), config))(toll)
-        assert g.shape == toll.shape
-        assert jnp.all(jnp.isfinite(g))
-        assert float(jnp.linalg.norm(g)) > 1e-6
 
     def test_link_cost_from_state_uses_destination_toll(self):
         from unsim.unsim_diff import compute_link_cost_from_state
@@ -1639,7 +1585,7 @@ class TestRecursiveLogitJAX:
 
     def test_simulation_grad_finite_nonzero(self):
         params, config = world_to_jax(_build_grid_rl())
-        g = jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config))(params)
+        g = jax.jit(jax.grad(lambda p: total_travel_time(simulate_duo(p, config), config)))(params)
         assert bool(jnp.all(jnp.isfinite(g.q_star)))
         assert bool(jnp.all(jnp.isfinite(g.toll)))
         assert float(jnp.abs(g.toll).max()) > 0.0

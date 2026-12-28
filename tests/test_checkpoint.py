@@ -107,31 +107,30 @@ class TestSimulateDuoCheckpoint:
 
     @pytest.fixture(autouse=True, scope="class")
     def setup(self, request):
-        """Build the scenario and the reference state once for the class."""
+        """Build the scenario once for the class."""
         cls = request.cls
         cls.params, cls.config = world_to_jax(make_duo_world())
-        cls.state_ref = simulate_duo(cls.params, cls.config)
+
+    def grad_and_state(self, ce):
+        """Gradient of TTT and the cumulative counts of the same run, so that one compilation gives both."""
+        def loss(p):
+            state = simulate_duo(p, self.config, checkpoint_every=ce)
+            return total_travel_time(state, self.config), (state.cum_arrival, state.cum_departure_d)
+        return jax.jit(jax.grad(loss, has_aux=True))(self.params)
 
     @pytest.fixture(scope="class")
-    def grad_ref(self, request):
-        """Gradient of TTT on the default (non-checkpointed) path."""
-        cls = request.cls
-        return jax.grad(lambda p: total_travel_time(simulate_duo(p, cls.config), cls.config))(cls.params)
+    def ref(self):
+        """Gradient and state on the default (non-checkpointed) path."""
+        return self.grad_and_state(None)
 
     @pytest.mark.parametrize("ce", CE_VALUES_DUO)
-    def test_state_matches(self, ce):
-        state = simulate_duo(self.params, self.config, checkpoint_every=ce)
-        assert np.allclose(np.array(self.state_ref.cum_arrival),
-                           np.array(state.cum_arrival), atol=1e-5)
-        assert np.allclose(np.array(self.state_ref.cum_departure_d),
-                           np.array(state.cum_departure_d), atol=1e-5)
-
-    @pytest.mark.parametrize("ce", CE_VALUES_DUO)
-    def test_grad_matches(self, ce, grad_ref):
-        grad = jax.grad(
-            lambda p: total_travel_time(
-                simulate_duo(p, self.config, checkpoint_every=ce), self.config)
-        )(self.params)
+    def test_state_and_grad_match(self, ce, ref):
+        grad_ref, (cum_arrival_ref, cum_departure_d_ref) = ref
+        grad, (cum_arrival, cum_departure_d) = self.grad_and_state(ce)
+        assert np.allclose(np.array(cum_arrival_ref),
+                           np.array(cum_arrival), atol=1e-5)
+        assert np.allclose(np.array(cum_departure_d_ref),
+                           np.array(cum_departure_d), atol=1e-5)
         assert np.allclose(np.array(grad_ref.q_star),
                            np.array(grad.q_star), atol=1e-4)
         assert np.allclose(np.array(grad_ref.od_demand_rate),
@@ -180,12 +179,16 @@ class TestSimulateDuoLogitCheckpoint:
         return (total_travel_time(state, self.config) + jnp.sum(self.weights * (state.cum_arrival_d + 2 * state.cum_departure_d))
                 + 10 * jnp.sum(state.demand_queue) + 10 * jnp.sum(state.absorbed_count))
 
+    @pytest.fixture(scope="class")
+    def ref(self):
+        """Value and gradient of the loss on the default (non-checkpointed) path."""
+        return jax.jit(jax.value_and_grad(self.loss), static_argnums=1)(self.params, None)
+
     # Segments inside a route update interval (3), one interval per segment (10), two intervals per segment and remaining intervals (25, rounded down to 20).
     @pytest.mark.parametrize("ce", [3, 10, 25])
-    def test_value_and_grad_match(self, ce):
-        evaluate = jax.jit(jax.value_and_grad(self.loss), static_argnums=1)
-        ref, g_ref = evaluate(self.params, None)
-        value, g = evaluate(self.params, ce)
+    def test_value_and_grad_match(self, ce, ref):
+        ref, g_ref = ref
+        value, g = jax.jit(jax.value_and_grad(self.loss), static_argnums=1)(self.params, ce)
         np.testing.assert_allclose(value, ref, rtol=1e-6)
         for name in ("u", "kappa", "q_star", "toll", "od_demand_rate"):
             assert np.linalg.norm(getattr(g_ref, name)) > 0
