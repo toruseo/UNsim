@@ -6,7 +6,7 @@ Optimizes per-link, per-time-period toll values to minimize:
   L(toll) = TTT(toll) + lambda * ||toll||_2^2
 
 Usage:
-  python examples/example12b_toll_optimization.py
+  python examples/arxiv_v3/example12b_toll_optimization.py
 
 Environment variables:
   PEAK_FACTOR : peak demand multiplier (default 1.5)
@@ -172,7 +172,7 @@ print(f"  Cached: forward {t_fwd_cached:.2f}s, gradient {t_grad_cached:.2f}s")
 
 
 # ================================================================
-# 4. L-BFGS-B optimization
+# 4. Adam optimization
 # ================================================================
 
 STEPS = int(os.environ.get("STEPS", "200"))

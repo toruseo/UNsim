@@ -312,6 +312,40 @@ class TestTravelTimeAuto:
 
 
 # ================================================================
+# Test travel times on empty links
+# ================================================================
+
+def test_empty_link_is_free_flow():
+    """A virtual vehicle entering an empty link takes the free-flow travel time, not the time until the next departure.
+
+    Uncongested 2-link road (free-flow 40 s) with two platoons, plus an unused link lx (20 s).
+    The flow 0.3 makes cum_arrival and cum_departure of the emptied links differ by float32 rounding.
+    """
+    W = World(name="", deltat=5, tmax=1000, print_mode=0)
+    for i, name in enumerate(("O", "M", "D", "X")):
+        W.addNode(name, i, 0)
+    W.addLink("l1", "O", "M", length=500, free_flow_speed=25, capacity=1.0)
+    W.addLink("l2", "M", "D", length=500, free_flow_speed=25, capacity=1.0)
+    W.addLink("lx", "M", "X", length=500, free_flow_speed=25, capacity=1.0)
+    W.adddemand("O", "D", 0, 200, flow=0.3)
+    W.adddemand("O", "D", 600, 800, flow=0.3)
+    params, config = world_to_jax(W)
+    state = simulate_duo(params, config)
+
+    ts = jnp.arange(0.0, 900.0, 12.5)
+    for fn in (lambda t: travel_time([0, 1], t, state, params, config),
+               lambda t: travel_time_soft(0, 2, t, state, params, config),
+               lambda t: travel_time_auto(0, 2, t, state, params, config)):
+        np.testing.assert_allclose(np.asarray(jax.jit(jax.vmap(fn))(ts)), 40.0, atol=1e-2)
+    unused = jax.vmap(lambda t: link_exit_time(2, t, state, params, config) - t)(ts)
+    np.testing.assert_allclose(np.asarray(unused), 20.0, atol=1e-2)
+
+    # d(travel time)/d(u) = -d/u^2 between the platoons
+    grad_u = jax.grad(lambda u: travel_time([0, 1], 400.0, state, params._replace(u=u), config))(params.u)
+    np.testing.assert_allclose(np.asarray(grad_u), [-0.8, -0.8, 0.0], atol=1e-4)
+
+
+# ================================================================
 # Test compute_link_cost_from_state
 # ================================================================
 

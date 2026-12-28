@@ -105,6 +105,7 @@ pip install unsim
 ```
 If you want to use JAX acceleration, install your preferred JAX build such as `jax[cpu]` and `jax[cuda13]`.
 The optimal installation depends on your hardware and software configuration, so please check the [JAX official document](https://docs.jax.dev/en/latest/installation.html).
+Confirmed JAX version: v0.6.2 and later.
 Recommended JAX version: v0.12.1 and later.
 
 ## Technical Note

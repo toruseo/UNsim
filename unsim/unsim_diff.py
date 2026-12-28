@@ -633,6 +633,25 @@ def _nonneg(x):
     return x + jax.lax.stop_gradient(jnp.maximum(x, 0.0) - x)
 
 
+def _damp_tangent(x, factor):
+    """``x`` with its derivative multiplied by ``factor``.
+
+    Parameters
+    ----------
+    x : jnp.ndarray
+    factor : float
+        1.0 returns ``x`` itself.
+
+    Returns
+    -------
+    jnp.ndarray
+        Same value as ``x``.
+    """
+    if factor == 1.0:
+        return x
+    return factor * x + (1.0 - factor) * jax.lax.stop_gradient(x)
+
+
 def _inm_tie_corrections(theta, phi_in, phi_out, B, rem_dem, rem_sup, d_up, d_down, theta_in, theta_out):
     """Zero-valued terms that give the INM flow update the derivatives of "Derivatives at ties".
 
@@ -1627,8 +1646,78 @@ def compute_N(t_seconds, x, link_id, state, params, config):
     return _tie_min(N_free, N_cong)
 
 
+def _invert_search_row(row):
+    """Search row of a cumulative curve for ``_invert_lookup``.
+
+    Raises the last point of each plateau by a rounding tolerance, so that a count exceeding the plateau value only by float32 rounding is still found at the plateau onset.
+    Scans the whole row, but depends only on the curve: callers that look up the same curve repeatedly compute it once.
+
+    Parameters
+    ----------
+    row : jnp.ndarray, (m,)
+        Cumulative counts, possibly with small rounding-induced decreases.
+
+    Returns
+    -------
+    jnp.ndarray, (m,)
+        Non-decreasing row used only for segment selection (no gradient).
+    """
+    row = jax.lax.stop_gradient(row)
+    eps = jnp.finfo(row.dtype).eps
+    row_mono = jax.lax.cummax(row)
+    plateau_tol = jnp.maximum(jnp.asarray(_FLAT_TOL, dtype=row.dtype), 8.0 * eps * jnp.abs(row_mono[:-1]))
+    next_flat = (row_mono[1:] - row_mono[:-1]) <= plateau_tol
+    is_plateau = jnp.concatenate([jnp.array([False]), next_flat[1:], jnp.array([True])]) & (row_mono > row_mono[0])
+    ulp_tol = jnp.maximum(64.0, 0.25 * float(row.shape[0])) * eps * jnp.abs(row_mono)
+    return jax.lax.cummax(jnp.where(is_plateau, row_mono + ulp_tol, row_mono))
+
+
+def _invert_lookup(row, row_search, values):
+    """Inverse lookup of counts on a cumulative curve whose search row is given.
+    Differentiable.
+
+    Selects the earliest segment reaching each count (``side="left"``), so unused or emptied links map to the plateau onset and ``_tie_max`` yields the free-flow exit time.
+    Derivatives are zero on flat segments and for out-of-range counts, and pass straight through the clip on rising segments.
+
+    Parameters
+    ----------
+    row : jnp.ndarray, (m,)
+        Cumulative counts.
+    row_search : jnp.ndarray, (m,)
+        ``_invert_search_row(row)``.
+    values : jnp.ndarray, any shape
+        Target cumulative counts.
+
+    Returns
+    -------
+    jnp.ndarray, same shape as values
+        Fractional indices.
+    """
+    n = row.shape[0]
+    eps = jnp.finfo(row.dtype).eps
+    idx = jnp.clip(jnp.searchsorted(row_search, values, side="left"), 1, n - 1)
+    lo = idx - 1
+    a_lo = row[lo]
+    a_hi = row[idx]
+    diff = a_hi - a_lo
+    tol = jnp.maximum(jnp.asarray(_FLAT_TOL, dtype=row.dtype), 64.0 * eps * (jnp.abs(a_hi) + 1.0))
+    is_flat = diff <= tol
+    above_end = values > row_search[-1]
+    out_of_range = (values <= row[0]) | above_end
+    safe_diff = jnp.where(is_flat, 1.0, diff)
+    raw = jnp.where(above_end, 1.0, jnp.where(is_flat, 0.0, (values - a_lo) / safe_diff))
+    clamped = jnp.clip(raw, 0.0, 1.0)
+    frac = jnp.where(is_flat | out_of_range, clamped, raw + jax.lax.stop_gradient(clamped - raw))
+    res = lo.astype(row.dtype) + frac
+    return jnp.where(
+        is_flat | out_of_range,
+        jnp.clip(res, 0.0, float(n - 1)),
+        res + jax.lax.stop_gradient(jnp.clip(res, 0.0, float(n - 1)) - res),
+    )
+
+
 def invert_interp_1d(array_1d, value):
-    """Find fractional index where a monotonically non-decreasing array reaches *value*.
+    """Find the earliest fractional index where a monotonically non-decreasing array reaches *value*.
 
     This is the inverse of ``interp_1d``: given a target value, find the fractional index *t* such that ``interp_1d(array_1d, t) ~ value``.
     Uses ``searchsorted`` for segment selection and explicit linear interpolation for the differentiable part.
@@ -1645,26 +1734,10 @@ def invert_interp_1d(array_1d, value):
     jnp scalar
         Fractional index (multiply by ``dt`` to obtain time in seconds).
     """
-    n = array_1d.shape[0]
-    # Segment selection (non-differentiable, integer index only).
-    # side='right' ensures that when value exactly matches array[k], frac lands at 0 (not 1), avoiding the jnp.clip upper-boundary gradient cutoff.
-    idx = jnp.searchsorted(array_1d, value, side='right')
-    idx = jnp.clip(idx, 1, n - 1)
-    lo = idx - 1
-    # Differentiable linear interpolation within the segment.
-    # Straight-through clip: forward value is clamped for safety, but gradient flows through unclipped to avoid 0.5 attenuation at exact grid-point matches (frac=0 or frac=1).
-    a_lo = array_1d[lo]
-    a_hi = array_1d[idx]
-    slope = jnp.maximum(a_hi - a_lo, 1e-10)
-    raw_frac = (value - a_lo) / slope
-    frac = raw_frac + jax.lax.stop_gradient(
-        jnp.clip(raw_frac, 0.0, 1.0) - raw_frac)
-    result = (lo + frac).astype(array_1d.dtype)
-    return result + jax.lax.stop_gradient(
-        jnp.clip(result, 0.0, n - 1.0) - result)
+    return _invert_lookup(array_1d, _invert_search_row(array_1d), value)
 
 
-def link_exit_time(link_id, t_enter, state, params, config):
+def link_exit_time(link_id, t_enter, state, params, config, dep_search=None):
     """Compute the time a virtual vehicle exits a link.
     Differentiable.
 
@@ -1679,6 +1752,9 @@ def link_exit_time(link_id, t_enter, state, params, config):
     state : SimState
     params : Params
     config : NetworkConfig
+    dep_search : jnp.ndarray, (n_links, m), optional
+        ``_invert_search_row`` of every row of ``state.cum_departure``, for callers that evaluate many entry times.
+        None (default) computes the row of this link here.
 
     Returns
     -------
@@ -1696,7 +1772,9 @@ def link_exit_time(link_id, t_enter, state, params, config):
     t_freeflow = t_enter + d / u
 
     # Queuing constraint
-    t_queue = invert_interp_1d(state.cum_departure[link_id], N) * dt
+    row = state.cum_departure[link_id]
+    row_search = _invert_search_row(row) if dep_search is None else dep_search[link_id]
+    t_queue = _invert_lookup(row, row_search, N) * dt
 
     # At a tie the derivative follows the free-flow branch (see "Derivatives at ties").
     return _tie_max(t_freeflow, t_queue)
@@ -1751,27 +1829,10 @@ def invert_interp_batch(arrays_2d, values):
     jnp.ndarray, (K,)
         Fractional indices (multiply by ``dt`` to obtain time in seconds).
     """
-    n = arrays_2d.shape[1]
-    # Segment selection: vmap searchsorted over rows (non-differentiable part)
-    idx = jax.vmap(lambda row, v: jnp.searchsorted(row, v, side='right'))(
-        arrays_2d, values)
-    idx = jnp.clip(idx, 1, n - 1)
-    lo = idx - 1
-    # Differentiable linear interpolation within the segment.
-    # Straight-through clip (see invert_interp_1d for rationale).
-    row_ids = jnp.arange(arrays_2d.shape[0])
-    a_lo = arrays_2d[row_ids, lo]
-    a_hi = arrays_2d[row_ids, idx]
-    slope = jnp.maximum(a_hi - a_lo, 1e-10)
-    raw_frac = (values - a_lo) / slope
-    frac = raw_frac + jax.lax.stop_gradient(
-        jnp.clip(raw_frac, 0.0, 1.0) - raw_frac)
-    result = (lo + frac).astype(arrays_2d.dtype)
-    return result + jax.lax.stop_gradient(
-        jnp.clip(result, 0.0, n - 1.0) - result)
+    return jax.vmap(invert_interp_1d)(arrays_2d, values)
 
 
-def link_exit_time_batch(link_ids, t_enters, state, params, config):
+def link_exit_time_batch(link_ids, t_enters, state, params, config, dep_search=None):
     """Compute exit times for multiple links simultaneously.
     Differentiable.
 
@@ -1786,6 +1847,8 @@ def link_exit_time_batch(link_ids, t_enters, state, params, config):
     state : SimState
     params : Params
     config : NetworkConfig
+    dep_search : jnp.ndarray, (n_links, m), optional
+        See ``link_exit_time``.
 
     Returns
     -------
@@ -1803,7 +1866,9 @@ def link_exit_time_batch(link_ids, t_enters, state, params, config):
     t_freeflow = t_enters + d / u
 
     # Queuing constraint
-    t_queue = invert_interp_batch(state.cum_departure[link_ids], N) * dt
+    rows = state.cum_departure[link_ids]
+    rows_search = jax.vmap(_invert_search_row)(rows) if dep_search is None else dep_search[link_ids]
+    t_queue = jax.vmap(_invert_lookup)(rows, rows_search, N) * dt
 
     # At a tie the derivative follows the free-flow branch (see "Derivatives at ties").
     return _tie_max(t_freeflow, t_queue)
@@ -1921,6 +1986,9 @@ def travel_time_soft(origin_node, dest_node, t_depart, state, params, config,
     flat_valid = outlink_valid.reshape(-1)                  # (n_nodes * max_out,)
     flat_lids = safe_outlinks.reshape(-1)                   # (n_nodes * max_out,)
 
+    # Computed once here because it scans all timesteps and does not depend on the hop
+    dep_search = jax.vmap(_invert_search_row)(state.cum_departure)
+
     def hop_fn(_, carry):
         prob, t_weighted, acc_prob, acc_time = carry
 
@@ -1932,7 +2000,7 @@ def travel_time_soft(origin_node, dest_node, t_depart, state, params, config,
         # Batch link_exit_time for all (node, outlink) pairs
         flat_t_enter = jnp.repeat(t_arr, max_out)          # (n_nodes * max_out,)
         flat_exit = link_exit_time_batch(
-            flat_lids, flat_t_enter, state, params, config)
+            flat_lids, flat_t_enter, state, params, config, dep_search=dep_search)
         exit_times = flat_exit.reshape(n_nodes, max_out)    # (n_nodes, max_out)
 
         # Stop gradient on exit_times for near-zero-probability nodes to prevent NaN from large invert_interp gradients on flat cumulative curves at irrelevant (node, time) pairs.
@@ -2089,10 +2157,12 @@ def travel_time_auto(origin_node, dest_node, t_depart, state, params, config):
         (path_init, jnp.int32(origin_node), jnp.bool_(False)))
 
     # Chain link_exit_time over valid path entries
+    dep_search = jax.vmap(_invert_search_row)(state.cum_departure)
+
     def chain_step(i, t_current):
         lid = path[i]
         safe_lid = jnp.maximum(lid, 0)
-        t_next = link_exit_time(safe_lid, t_current, state, params, config)
+        t_next = link_exit_time(safe_lid, t_current, state, params, config, dep_search=dep_search)
         return jnp.where(lid >= 0, t_next, t_current)
 
     t_final = jax.lax.fori_loop(0, max_path, chain_step, jnp.asarray(t_depart, dtype=config.dtype))
@@ -3539,53 +3609,6 @@ def simulate_path(params, config, differentiable=True, checkpoint_every=None):
     )
 
 
-def _invert_cum_grid_safe(row, values):
-    """Differentiable inverse lookup of grid arrival counts on a cumulative departure row.
-
-    Uses ``side="left"`` with plateau ULP tolerance so unused or emptied links map to the plateau onset (yielding exact free-flow exit times under ``_tie_max`` even when ``cum_arrival`` and ``cum_departure`` differ by float32 rounding).
-    Zeroes derivatives on flat plateaus or out-of-range queries while preserving unclipped straight-through derivatives on active rising segments.
-
-    Parameters
-    ----------
-    row : jnp.ndarray, (m,)
-    values : jnp.ndarray, (k,)
-
-    Returns
-    -------
-    jnp.ndarray, (k,)
-    """
-    n = row.shape[0]
-    if n <= 1:
-        return jnp.zeros_like(values, dtype=row.dtype)
-    eps = jnp.finfo(row.dtype).eps
-    row_mono = jnp.maximum.accumulate(row)
-    plateau_tol = jnp.maximum(jnp.asarray(_FLAT_TOL, dtype=row.dtype), 8.0 * eps * jnp.abs(row_mono[:-1]))
-    next_flat = (row_mono[1:] - row_mono[:-1]) <= plateau_tol
-    is_plateau = jnp.concatenate([jnp.array([False]), next_flat[1:], jnp.array([True])]) & (row_mono > row_mono[0])
-    ulp_tol = jnp.maximum(64.0, 0.25 * float(n)) * eps * jnp.abs(row_mono)
-    row_search = jnp.maximum.accumulate(jnp.where(is_plateau, row_mono + ulp_tol, row_mono))
-
-    idx = jnp.clip(jnp.searchsorted(row_search, values, side="left"), 1, n - 1)
-    lo = idx - 1
-    a_lo = row[lo]
-    a_hi = row[idx]
-    diff = a_hi - a_lo
-    tol = jnp.maximum(jnp.asarray(_FLAT_TOL, dtype=row.dtype), 64.0 * eps * (jnp.abs(a_hi) + 1.0))
-    is_flat = diff <= tol
-    above_end = values > row_search[-1]
-    out_of_range = (values <= row[0]) | above_end
-    safe_diff = jnp.where(is_flat, 1.0, diff)
-    raw = jnp.where(above_end, 1.0, jnp.where(is_flat, 0.0, (values - a_lo) / safe_diff))
-    clamped = jnp.clip(raw, 0.0, 1.0)
-    frac = jnp.where(is_flat | out_of_range, clamped, raw + jax.lax.stop_gradient(clamped - raw))
-    res = lo.astype(row.dtype) + frac
-    return jnp.where(
-        is_flat | out_of_range,
-        jnp.clip(res, 0.0, float(n - 1)),
-        res + jax.lax.stop_gradient(jnp.clip(res, 0.0, float(n - 1)) - res),
-    )
-
-
 def path_travel_times(state, params, config, path_links_pad=None):
     """Compute FIFO experienced travel times for all paths across all departure timesteps.
     Differentiable.
@@ -3637,7 +3660,7 @@ def path_travel_times(state, params, config, path_links_pad=None):
     ks = jnp.arange(K, dtype=dtype)
     tgrid = ks * dt
     ff = config.link_lengths / params.u
-    tq = jax.vmap(_invert_cum_grid_safe)(state.cum_departure, state.cum_arrival[:, :K]) * dt
+    tq = jax.vmap(invert_interp_1d)(state.cum_departure, state.cum_arrival[:, :K]) * dt
     E = _tie_max(tgrid[None, :] + ff[:, None], tq)
     lt = E - tgrid[None, :]
 
@@ -4010,7 +4033,7 @@ def _rl_forward(cost_eff, config):
     def node_logsumexp(V):
         # qmin: min link value Q over the outlinks (inf for nodes without outlinks); z: sum of e = exp(-(Q - qmin) / tau)
         # Q is normalized before the division by tau: Q - qmin is exactly 0 at the min link, so e = 1 and z >= 1 there.
-        # Normalizing the logits -Q / tau instead lets XLA CPU contract the product and the subtraction into an FMA, which leaves a rounding residual that overflows exp at Q = 1e15 (issue #9).
+        # Normalizing the logits -Q / tau instead lets XLA CPU contract the product and the subtraction into an FMA, which leaves a rounding residual that overflows exp at Q = 1e15.
         Q = jnp.where(valid, c_pad + V[end], jnp.inf)
         qmin = jnp.min(Q, axis=1)
         e = jnp.where(valid, jnp.exp(-(Q - jnp.where(jnp.isfinite(qmin), qmin, 0.0)[:, None]) / tau), 0.0)
@@ -4121,7 +4144,7 @@ def rl_route_prob(link_cost, config):
     return prob(cost_eff)
 
 
-def _duo_route_update(t_state, t_index, state, tt_sum, params, link_state, config):
+def _duo_route_update(t_state, t_index, state, tt_sum, params, link_state, config, grad_damping=1.0):
     """Route choice of the route-update interval that starts at ``t_index``.
 
     The route-choice travel times (instantaneous, or averaged with ``config.tt_average``) plus the toll of the interval give the link costs.
@@ -4140,6 +4163,8 @@ def _duo_route_update(t_state, t_index, state, tt_sum, params, link_state, confi
     params : Params
     link_state : LinkState
     config : NetworkConfig
+    grad_damping : float, optional
+        Factor of the derivative of the instantaneous link travel times (see ``simulate_duo``).
 
     Returns
     -------
@@ -4150,8 +4175,8 @@ def _duo_route_update(t_state, t_index, state, tt_sum, params, link_state, confi
         Branching probabilities in link order for logit and recursive logit.
     new_tt_sum : jnp.ndarray, (n_links,)
     """
-    link_tt = compute_instantaneous_tt(t_state, state, link_state, params, config,
-                                       method=config.tt_method)
+    link_tt = _damp_tangent(compute_instantaneous_tt(t_state, state, link_state, params, config,
+                                                     method=config.tt_method), grad_damping)
     link_tt, new_tt_sum = _duo_route_tt(t_index, link_tt, tt_sum, config)
     toll_step = jnp.minimum(
         t_index // config.toll_step_size,
@@ -4173,7 +4198,7 @@ def _duo_route_update(t_state, t_index, state, tt_sum, params, link_state, confi
     return next_link_ids, route_match, route_prob, new_tt_sum
 
 
-def _duo_step_tt_sum(t_index, t_state, state, tt_sum, params, link_state, config):
+def _duo_step_tt_sum(t_index, t_state, state, tt_sum, params, link_state, config, grad_damping=1.0):
     """Running sum of the instantaneous link travel times after one timestep (``config.tt_average`` only).
 
     At the first timestep of an interval ``_duo_route_update`` has already reset ``tt_sum`` to zero, and ``_duo_route_tt`` returns zero again there, as in a route update step.
@@ -4188,6 +4213,8 @@ def _duo_step_tt_sum(t_index, t_state, state, tt_sum, params, link_state, config
     params : Params
     link_state : LinkState
     config : NetworkConfig
+    grad_damping : float, optional
+        Factor of the derivative of the instantaneous link travel times (see ``simulate_duo``).
 
     Returns
     -------
@@ -4195,8 +4222,8 @@ def _duo_step_tt_sum(t_index, t_state, state, tt_sum, params, link_state, config
     """
     if not config.tt_average:
         return tt_sum
-    link_tt = compute_instantaneous_tt(t_state, state, link_state, params, config,
-                                       method=config.tt_method)
+    link_tt = _damp_tangent(compute_instantaneous_tt(t_state, state, link_state, params, config,
+                                                     method=config.tt_method), grad_damping)
     return _duo_route_tt(t_index, link_tt, tt_sum, config)[1]
 
 
@@ -4267,7 +4294,7 @@ def _scan_route_intervals(update_fn, step_fn, init_carry, config, checkpoint_eve
 
 
 def duo_simulation_step(carry, t_index, params, link_state, config,
-                        origin_ids, od_cum, od_cum_agg, route_match, route_prob=None):
+                        origin_ids, od_cum, od_cum_agg, route_match, route_prob=None, grad_damping=1.0):
     """One DUO timestep for jax.lax.scan (windowed carry).
 
     Parameters
@@ -4286,6 +4313,8 @@ def duo_simulation_step(carry, t_index, params, link_state, config,
         Routing matrices of the current route-update interval from ``_duo_route_update``.
     route_prob : jnp.ndarray or None, (n_links, n_dests)
         Link probabilities of the current route-update interval for logit and recursive logit.
+    grad_damping : float, optional
+        Factor of the derivatives of the supplies and the instantaneous link travel times (see ``simulate_duo``).
 
     Returns
     -------
@@ -4299,10 +4328,10 @@ def duo_simulation_step(carry, t_index, params, link_state, config,
 
     # LTM demands/supplies (W = "current time" in window coords)
     demands = compute_demands(W, fake_state, link_state, params, config)
-    supplies = compute_supplies(W, fake_state, link_state, params, config)
+    supplies = _damp_tangent(compute_supplies(W, fake_state, link_state, params, config), grad_damping)
 
     # Running sum of travel times for the next route update (tt_average only)
-    new_tt_sum = _duo_step_tt_sum(t_index, W, fake_state, carry.tt_sum, params, link_state, config)
+    new_tt_sum = _duo_step_tt_sum(t_index, W, fake_state, carry.tt_sum, params, link_state, config, grad_damping)
 
     # Node models, FIFO departures by destination, routing
     ht, ht1 = _hist_indices(config, t_index)
@@ -4435,7 +4464,7 @@ def _duo_route_match(next_link_ids, dists, link_cost, config, route_prob=None):
 
 
 def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
-                            origin_ids, od_cum, od_cum_agg, route_match, route_prob=None):
+                            origin_ids, od_cum, od_cum_agg, route_match, route_prob=None, grad_damping=1.0):
     """One DUO timestep for forward-only jax.lax.scan (full-array carry).
 
     Uses absolute ``t_index`` into full-history arrays instead of a sliding window.
@@ -4457,6 +4486,8 @@ def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
         Routing matrices of the current route-update interval from ``_duo_route_update``.
     route_prob : jnp.ndarray or None, (n_links, n_dests)
         Link probabilities of the current route-update interval for logit and recursive logit.
+    grad_damping : float, optional
+        Factor of the derivatives of the supplies and the instantaneous link travel times (see ``simulate_duo``).
 
     Returns
     -------
@@ -4469,10 +4500,10 @@ def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
 
     # LTM demands/supplies (absolute t_index)
     demands = compute_demands(t_index, state, link_state, params, config)
-    supplies = compute_supplies(t_index, state, link_state, params, config)
+    supplies = _damp_tangent(compute_supplies(t_index, state, link_state, params, config), grad_damping)
 
     # Running sum of travel times for the next route update (tt_average only)
-    new_tt_sum = _duo_step_tt_sum(t_index, t_index, state, carry.tt_sum, params, link_state, config)
+    new_tt_sum = _duo_step_tt_sum(t_index, t_index, state, carry.tt_sum, params, link_state, config, grad_damping)
 
     # Node models, FIFO departures by destination, routing
     ht, ht1 = _hist_indices(config, t_index)
@@ -4510,7 +4541,7 @@ def duo_simulation_step_fwd(carry, t_index, params, link_state, config,
     return new_carry, output
 
 
-def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
+def simulate_duo(params, config, differentiable=True, checkpoint_every=None, grad_damping=1.0):
     """Run DUO simulation.
 
     Parameters
@@ -4526,11 +4557,22 @@ def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
         Smaller values save more memory.
         Only effective when ``differentiable=True``.
         Values of at least ``config.route_update_interval`` are rounded down to a multiple of it (see ``_scan_route_intervals``).
+    grad_damping : float, optional
+        Factor in [0, 1] of the derivatives of the link supplies and of the instantaneous link travel times of the route choice.
+        The returned state does not depend on it.
+        1.0 (default) gives the exact derivatives and should be used unless they explode.
+        In deep congestion these two quantities feed small changes of the state back into the flows and can amplify them exponentially in time, so that the exact gradient becomes too large and too irregular for an optimization.
+        A value below 1 weakens this feedback in the derivatives only; 0 removes it.
+        The result is then not the derivative of the simulation: it does not agree with finite differences and there is no guarantee that it is a descent direction or that it stays bounded.
+        Choose the value by experiment; where the exact gradient does not explode, a damped one can give a worse optimum.
 
     Returns
     -------
     SimState
     """
+    grad_damping = float(grad_damping)
+    if not 0.0 <= grad_damping <= 1.0:
+        raise ValueError("grad_damping must be in [0, 1]")
     link_state = compute_link_state(params, config)
     n_dests = config.n_dests
 
@@ -4545,7 +4587,7 @@ def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
     def route_update(carry, t_state, t_index, state):
         # Route choice of the interval; the carry keeps the trees (unchanged in "duo_rl") and the reset tt_sum
         next_link_ids, route_match, route_prob, tt_sum = _duo_route_update(
-            t_state, t_index, state, carry.tt_sum, params, link_state, config)
+            t_state, t_index, state, carry.tt_sum, params, link_state, config, grad_damping)
         if next_link_ids is not None:
             carry = carry._replace(prev_next_link_ids=next_link_ids)
         return carry._replace(tt_sum=tt_sum), (route_match, route_prob)
@@ -4570,7 +4612,7 @@ def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
 
         def step_fn(carry, t_index, route):
             return duo_simulation_step(carry, t_index, params, link_state, config,
-                                       origin_ids, od_cum, od_cum_agg, *route)
+                                       origin_ids, od_cum, od_cum_agg, *route, grad_damping=grad_damping)
 
         # Strict FIFO appends one row per timestep to the arrival histories and reads only written rows.
         write_once = ("cum_arrival_full", "cum_arrival_d") if config.node_fifo == "strict" else ()
@@ -4595,7 +4637,7 @@ def simulate_duo(params, config, differentiable=True, checkpoint_every=None):
 
         def step_fn(carry, t_index, route):
             return duo_simulation_step_fwd(carry, t_index, params, link_state, config,
-                                           origin_ids, od_cum, od_cum_agg, *route)
+                                           origin_ids, od_cum, od_cum_agg, *route, grad_damping=grad_damping)
 
         final_carry, outputs = _scan_route_intervals(update_fn, step_fn, init_carry, config)
         return _build_state_fwd(final_carry, outputs, config)
