@@ -18,6 +18,7 @@
 - An end-to-end differentiable simulation using JAX
 - GPU-accelerated simulation: 0.2 sec for forward simulation on the Chicago-Sketch dataset (2500 links, 1 million vehicles, 3 hours), and 1 sec for backward differentiation, with 9GB VRAM (on RTX 5060 Ti).
 - The basic features and syntax are almost identical to those of the [UXsim](https://github.com/toruseo/UXsim) traffic flow simulator
+- LLM friendly: AI agents can easily set up simulation scenarios and conduct various experiments autonomously and efficiently thanks to the code-only design. [A skill for AI agents is available](https://github.com/UXsim-dev/AI-agent-skills/blob/main/skills/unsim/SKILL.md).
 
 ## Simulation Examples
 
