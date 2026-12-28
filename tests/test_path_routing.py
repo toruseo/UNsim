@@ -307,55 +307,59 @@ class TestGradientsAndCheckpointing:
         W = build_crossover_world(fifo="strict")
         params, config = world_to_jax(W)
 
-        # 1. Bottleneck capacity q_star on l_ma (index 2)
-        def loss_q(q_ma):
-            p2 = params._replace(q_star=params.q_star.at[2].set(q_ma))
+        # One jitted loss of the three variables, so that the finite differences and the derivatives share its compilations.
+        @jax.jit
+        def loss(x):
+            """TTT for x = (q_star of l_ma (index 2), u of l_ad (index 4), flow scale of path 0)."""
+            h2 = params.path_demand_rate.at[0].set(params.path_demand_rate[0] * x[2])
+            p2 = params._replace(q_star=params.q_star.at[2].set(x[0]), u=params.u.at[4].set(x[1]), path_demand_rate=h2)
             return total_travel_time(simulate_path(p2, config), config)
 
-        q0 = float(params.q_star[2])
-        eps = 1e-3
-        fd_q = (float(loss_q(q0 + eps)) - float(loss_q(q0 - eps))) / (2.0 * eps)
-        ad_q = float(jax.grad(loss_q)(jnp.float32(q0)))
-        _, jvp_q = jax.jvp(loss_q, (jnp.float32(q0),), (jnp.float32(1.0),))
-        assert ad_q < 0.0
-        assert ad_q == pytest.approx(fd_q, rel=2e-2)
-        assert float(jvp_q) == pytest.approx(ad_q, rel=1e-4)
+        x0 = np.array([float(params.q_star[2]), float(params.u[4]), 1.0])
+        eps = np.array([1e-3, 2e-2, 2e-3])
+        ad = np.asarray(jax.grad(loss)(jnp.asarray(x0, jnp.float32)))
+        fd = np.zeros(3)
+        for i in range(3):
+            step = eps[i] * np.eye(3)[i]
+            fd[i] = (float(loss(jnp.asarray(x0 + step, jnp.float32))) - float(loss(jnp.asarray(x0 - step, jnp.float32)))) / (2.0 * eps[i])
 
-        # 2. Free-flow speed u on l_ad (index 4)
-        def loss_u(u_ad):
-            p2 = params._replace(u=params.u.at[4].set(u_ad))
-            return total_travel_time(simulate_path(p2, config), config)
+        # 1. Bottleneck capacity q_star on l_ma
+        _, jvp_q = jax.jvp(loss, (jnp.asarray(x0, jnp.float32),), (jnp.array([1.0, 0.0, 0.0], jnp.float32),))
+        assert ad[0] < 0.0
+        assert ad[0] == pytest.approx(fd[0], rel=2e-2)
+        assert float(jvp_q) == pytest.approx(ad[0], rel=1e-4)
 
-        u0 = float(params.u[4])
-        eps_u = 2e-2
-        fd_u = (float(loss_u(u0 + eps_u)) - float(loss_u(u0 - eps_u))) / (2.0 * eps_u)
-        ad_u = float(jax.grad(loss_u)(jnp.float32(u0)))
-        assert ad_u < 0.0
-        assert ad_u == pytest.approx(fd_u, rel=2e-2)
+        # 2. Free-flow speed u on l_ad
+        assert ad[1] < 0.0
+        assert ad[1] == pytest.approx(fd[1], rel=2e-2)
 
         # 3. Path departure flow scale on path 0
-        def loss_h(scale):
-            h2 = params.path_demand_rate.at[0].set(params.path_demand_rate[0] * scale)
-            return total_travel_time(simulate_path(params._replace(path_demand_rate=h2), config), config)
+        assert ad[2] > 0.0
+        assert ad[2] == pytest.approx(fd[2], rel=2e-2)
 
-        eps_h = 2e-3
-        fd_h = (float(loss_h(1.0 + eps_h)) - float(loss_h(1.0 - eps_h))) / (2.0 * eps_h)
-        ad_h = float(jax.grad(loss_h)(jnp.float32(1.0)))
-        assert ad_h > 0.0
-        assert ad_h == pytest.approx(fd_h, rel=2e-2)
+    @staticmethod
+    def grad_and_state(ce):
+        """Gradient of TTT and the cumulative counts of the same run, so that one compilation gives both."""
+        params, config = world_to_jax(build_crossover_world(fifo="strict"))
+
+        def loss(p):
+            state = simulate_path(p, config, checkpoint_every=ce)
+            return total_travel_time(state, config), (state.cum_arrival, state.cum_departure)
+
+        return jax.jit(jax.grad(loss, has_aux=True))(params)
+
+    @pytest.fixture(scope="class")
+    def checkpoint_ref(self):
+        """Gradient and state on the default (non-checkpointed) path."""
+        return self.grad_and_state(None)
 
     @pytest.mark.parametrize("ce", [1, 11, 70, 280, 500])
-    def test_checkpoint_every_matches_default(self, ce):
-        W = build_crossover_world(fifo="strict")
-        params, config = world_to_jax(W)
-        st_ref = simulate_path(params, config)
-        g_ref = jax.grad(lambda p: total_travel_time(simulate_path(p, config), config))(params)
+    def test_checkpoint_every_matches_default(self, ce, checkpoint_ref):
+        g_ref, (cum_arrival_ref, cum_departure_ref) = checkpoint_ref
+        g_ce, (cum_arrival, cum_departure) = self.grad_and_state(ce)
 
-        st_ce = simulate_path(params, config, checkpoint_every=ce)
-        g_ce = jax.grad(lambda p: total_travel_time(simulate_path(p, config, checkpoint_every=ce), config))(params)
-
-        np.testing.assert_allclose(np.asarray(st_ce.cum_arrival), np.asarray(st_ref.cum_arrival), atol=1e-5)
-        np.testing.assert_allclose(np.asarray(st_ce.cum_departure), np.asarray(st_ref.cum_departure), atol=1e-5)
+        np.testing.assert_allclose(np.asarray(cum_arrival), np.asarray(cum_arrival_ref), atol=1e-5)
+        np.testing.assert_allclose(np.asarray(cum_departure), np.asarray(cum_departure_ref), atol=1e-5)
         np.testing.assert_allclose(np.asarray(g_ce.q_star), np.asarray(g_ref.q_star), atol=1e-4)
         np.testing.assert_allclose(np.asarray(g_ce.u), np.asarray(g_ref.u), atol=1e-4)
         np.testing.assert_allclose(np.asarray(g_ce.path_demand_rate), np.asarray(g_ref.path_demand_rate), atol=1e-4)
@@ -423,7 +427,7 @@ class TestPathTravelTimesAndFacade:
         dt = config.deltat
         i1 = int(round(500.0 / dt))
         g_raw = float(
-            jax.grad(
+            jax.jit(jax.grad(
                 lambda fl: total_travel_time(
                     simulate_path(
                         params._replace(path_demand_rate=params.path_demand_rate.at[0, :i1].set(fl)),
@@ -431,7 +435,7 @@ class TestPathTravelTimesAndFacade:
                     ),
                     config,
                 )
-            )(jnp.float32(0.55))
+            ))(jnp.float32(0.55))
         )
         assert float(g_fac[d0_ref]) == pytest.approx(g_raw, rel=1e-5)
 
@@ -544,7 +548,7 @@ class TestPathTravelTimeAccuracy:
         expected = 40.0 + (0.61 / 0.33 - 1.0) * (ks * 5.0)
         np.testing.assert_allclose(ptt[ks], expected, atol=1e-3)
 
-        J = np.asarray(jax.jacrev(eval_ptt)(params.path_demand_rate))[:, 0, :]
+        J = np.asarray(jax.jit(jax.jacrev(eval_ptt))(params.path_demand_rate))[:, 0, :]
         np.testing.assert_allclose(J[20, :15], 5.0 / 0.33, rtol=1e-4)
         np.testing.assert_allclose(J[170, :], 0.0, atol=1e-6)
 
@@ -558,11 +562,11 @@ class TestPathTravelTimeAccuracy:
             return path_travel_times(st, p2, config)
 
         # Unused link l_ob (index 2, L=900, u=20) -> -900 / 20^2 = -2.25
-        g_unused = np.asarray(jax.grad(lambda u_vec: tt_at(u_vec)[1, 20])(params.u))
+        g_unused = np.asarray(jax.jit(jax.grad(lambda u_vec: tt_at(u_vec)[1, 20]))(params.u))
         assert float(g_unused[2]) == pytest.approx(-2.25, rel=1e-4)
 
         # Emptied link l_oa (index 0, L=600, u=20) at t=1200s (k=240, well after queue clears) -> -600 / 20^2 = -1.50
-        g_emptied = np.asarray(jax.grad(lambda u_vec: tt_at(u_vec)[0, 240])(params.u))
+        g_emptied = np.asarray(jax.jit(jax.grad(lambda u_vec: tt_at(u_vec)[0, 240]))(params.u))
         assert float(g_emptied[0]) == pytest.approx(-1.50, rel=1e-4)
         assert float(g_emptied[1]) == pytest.approx(-1.50, rel=1e-4)
 
@@ -596,13 +600,13 @@ class TestPathTravelTimeAccuracy:
         np.testing.assert_allclose(ref_an, 40.0, atol=1e-4)
 
         g_h = np.asarray(
-            jax.grad(
+            jax.jit(jax.grad(
                 lambda h: path_travel_times(
                     simulate_path(params._replace(path_demand_rate=h), config, differentiable=True),
                     params._replace(path_demand_rate=h),
                     config,
                 )[0, 20]
-            )(params.path_demand_rate)
+            ))(params.path_demand_rate)
         )
         np.testing.assert_allclose(g_h, 0.0, atol=1e-6)
 

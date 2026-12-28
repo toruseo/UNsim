@@ -314,7 +314,7 @@ class TestCompilation:
         u1 = M.parameter("link1", "free_flow_speed")
         _, grad = M.objective(lambda R: R.metrics.total_travel_time(), grad_damping=0.5).value_and_gradient(wrt=[u1])
         p, c = M.raw.params, M.raw.config
-        ref = jax.grad(lambda q: total_travel_time(simulate_duo(q, c, grad_damping=0.5), c))(p).u[0]
+        ref = jax.jit(jax.grad(lambda q: total_travel_time(simulate_duo(q, c, grad_damping=0.5), c)))(p).u[0]
         assert float(grad[u1]) == pytest.approx(float(ref), rel=1e-5)
         with pytest.raises(ValueError):
             build_merge_world().compile(backend="jax").run(grad_damping=0.5)
